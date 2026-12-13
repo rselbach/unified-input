@@ -1,0 +1,295 @@
+use crate::input::*;
+use anyhow::{Context, Result, bail, ensure};
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    sync::mpsc,
+    time::{self, Instant},
+};
+use tokio_util::codec::{FramedRead, FramedWrite, LengthDelimitedCodec};
+
+const HEARTBEAT: Duration = Duration::from_secs(3);
+const TIMEOUT: Duration = Duration::from_secs(9);
+const FRAME_LIMIT: usize = CLIPBOARD_LIMIT + 32;
+
+#[derive(Debug, Serialize, Deserialize)]
+enum Message {
+    Screen(ScreenGeometry, Side),
+    Input(u64, Input),
+    Clipboard(Clipboard),
+    Heartbeat,
+}
+
+pub type Receiver = mpsc::UnboundedReceiver<Event>;
+
+#[derive(Debug)]
+pub struct PlatformStopped;
+impl std::fmt::Display for PlatformStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("platform stopped")
+    }
+}
+
+pub async fn event(events: &mut Receiver) -> Result<Event> {
+    match events.recv().await.context(PlatformStopped)? {
+        #[cfg(target_os = "macos")]
+        Event::Error(e) => Err(anyhow::anyhow!(e).context(PlatformStopped)),
+        e => Ok(e),
+    }
+}
+
+#[derive(Default, Debug, PartialEq)]
+enum Focus {
+    #[default]
+    Local,
+    Sending {
+        cursor: Point,
+        buttons: u8,
+    },
+    Receiving,
+}
+
+struct Session<'a, P: Platform> {
+    platform: &'a mut P,
+    side: Side,
+    screen: Option<ScreenGeometry>,
+    announced: bool,
+    focus: Focus,
+    turn: u64,
+}
+
+impl<P: Platform> Drop for Session<'_, P> {
+    fn drop(&mut self) {
+        self.reset();
+        self.platform.set_side(None);
+    }
+}
+
+impl<P: Platform> Session<'_, P> {
+    fn reset(&mut self) {
+        match std::mem::take(&mut self.focus) {
+            Focus::Sending { .. } => self
+                .platform
+                .release(self.platform.capture_geometry().center()),
+            Focus::Receiving => self.platform.inject(Input::Leave),
+            Focus::Local => (),
+        }
+    }
+
+    fn local(&mut self, event: Event) -> Option<Message> {
+        match event {
+            Event::Clipboard(data) if data.valid() => return Some(Message::Clipboard(data)),
+            Event::ShapeChanged(g) => {
+                self.announced = g.valid();
+                return Some(Message::Screen(g, self.side));
+            }
+            _ => {}
+        }
+        let side = self.side;
+        let remote = self.screen?;
+        let local = self.platform.capture_geometry();
+        let input = match (event, &mut self.focus) {
+            (Event::Position((x, y)), Focus::Local | Focus::Receiving)
+                if local.valid()
+                    && self.announced
+                    && self.platform.geometry().valid()
+                    && side.distance(local, x.into(), y.into()) <= 0
+                    && self.platform.capture() =>
+            {
+                self.reset();
+                // Each takeover supersedes all earlier input. Opposing edges have
+                // different low bits, so simultaneous claims have a total order.
+                self.turn =
+                    (self.turn | 1) + 1 + u64::from(matches!(side, Side::Right | Side::Bottom));
+                let cursor = side.entry(local, remote, (x, y), 0);
+                self.focus = Focus::Sending { cursor, buttons: 0 };
+                Input::Enter(cursor)
+            }
+            (Event::Motion(dx, dy), Focus::Sending { cursor, buttons }) => {
+                let (x, y) = (
+                    i32::from(cursor.0) + i32::from(dx),
+                    i32::from(cursor.1) + i32::from(dy),
+                );
+                *cursor = remote.clamp(cursor.0.saturating_add(dx), cursor.1.saturating_add(dy));
+                let back = side.opposite();
+                if *buttons == 0 && local.valid() && back.distance(remote, x, y) < 0 {
+                    self.platform.release(back.entry(remote, local, *cursor, 1));
+                    self.focus = Focus::Local;
+                    Input::Leave
+                } else {
+                    Input::Move(*cursor)
+                }
+            }
+            (Event::CaptureLost, Focus::Sending { .. }) => {
+                self.reset();
+                Input::Leave
+            }
+            (Event::Input(input), Focus::Sending { buttons, .. }) => {
+                if let Input::Button { button, down } = input {
+                    if down {
+                        *buttons |= 1 << button;
+                    } else {
+                        *buttons &= !(1 << button);
+                    }
+                }
+                input
+            }
+            _ => return None,
+        };
+        Some(Message::Input(self.turn, input))
+    }
+
+    fn receive(&mut self, message: Message) -> Result<()> {
+        match message {
+            Message::Heartbeat => (),
+            Message::Clipboard(data) if data.valid() => self.platform.set_clipboard(data),
+            Message::Screen(g, side) => {
+                ensure!(side == self.side.opposite(), "inconsistent screen layout");
+                ensure!(g.valid(), "remote display unavailable");
+                self.screen = Some(g);
+                if let Focus::Sending { cursor, .. } = &mut self.focus {
+                    *cursor = g.clamp(cursor.0, cursor.1);
+                }
+                self.platform.set_side(Some(self.side));
+            }
+            Message::Input(turn, _) if turn < self.turn => (),
+            Message::Input(turn, input) => {
+                ensure!(
+                    self.screen.is_some() && self.announced,
+                    "input before layout"
+                );
+                if matches!(input, Input::Enter(_)) {
+                    ensure!(
+                        turn > self.turn && turn / 2 <= self.turn / 2 + 1,
+                        "invalid takeover"
+                    );
+                    self.reset();
+                    self.turn = turn;
+                    self.focus = Focus::Receiving;
+                } else {
+                    ensure!(
+                        turn == self.turn && self.focus == Focus::Receiving,
+                        "input outside capture"
+                    );
+                }
+                match input {
+                    Input::Leave => self.focus = Focus::Local,
+                    Input::Button { button: 5.., .. }
+                    | Input::Key {
+                        code: 0 | 768.., ..
+                    } => bail!("invalid input"),
+                    _ => (),
+                }
+                self.platform.inject(input);
+            }
+            _ => bail!("invalid message for this peer"),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum End {
+    Shutdown,
+    Disconnected,
+    TimedOut,
+}
+
+pub async fn run(
+    platform: &mut impl Platform,
+    events: &mut Receiver,
+    side: Side,
+    socket: impl AsyncRead + AsyncWrite + Unpin,
+    stop: impl Future<Output = ()>,
+) -> Result<End> {
+    let codec = || {
+        LengthDelimitedCodec::builder()
+            .max_frame_length(FRAME_LIMIT)
+            .new_codec()
+    };
+    let (reader, writer) = tokio::io::split(socket);
+    let reader = FramedRead::new(reader, codec());
+    let mut writer = FramedWrite::new(writer, codec());
+    let result = tokio::select! {
+        _ = stop => Ok(End::Shutdown),
+        result = exchange(platform, events, side, reader, &mut writer) => result.map(|_| End::Disconnected),
+    };
+    if let Err(error) = result {
+        use std::io::ErrorKind::*;
+        if error.is::<time::error::Elapsed>() {
+            return Ok(End::TimedOut);
+        }
+        // A killed peer cannot send close_notify. The codec only delivers
+        // complete frames, so any unfinished message is discarded.
+        return match error.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
+            Some(
+                UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | NotConnected,
+            ) => Ok(End::Disconnected),
+            Some(TimedOut) => Ok(End::TimedOut),
+            _ => Err(error),
+        };
+    }
+    // Dropping exchange releases input first. Give the current frame and
+    // TLS close_notify a bounded chance to flush before dropping the socket.
+    let close = SinkExt::<&[u8]>::close(&mut writer);
+    let _ = time::timeout(Duration::from_millis(500), close).await;
+    result
+}
+
+async fn exchange(
+    platform: &mut impl Platform,
+    events: &mut Receiver,
+    side: Side,
+    mut reader: FramedRead<impl AsyncRead + Unpin, LengthDelimitedCodec>,
+    writer: &mut FramedWrite<impl AsyncWrite + Unpin, LengthDelimitedCodec>,
+) -> Result<()> {
+    let g = platform.geometry();
+    let mut session = Session {
+        announced: g.valid(),
+        platform,
+        side,
+        screen: None,
+        focus: Focus::Local,
+        turn: 0,
+    };
+    // Keep reading while a large clipboard is in flight in either direction.
+    // On overload end capture instead of silently dropping a key release.
+    let (tx, mut rx) = mpsc::channel::<Message>(256);
+    let send = async {
+        while let Some(message) = rx.recv().await {
+            let frame = postcard::to_stdvec(&message)?;
+            time::timeout(TIMEOUT, writer.send(frame.as_slice())).await??;
+        }
+        Ok(())
+    };
+    tokio::pin!(send);
+    if g.valid() {
+        tx.try_send(Message::Screen(g, side))?;
+    }
+    let mut ping = time::interval(HEARTBEAT);
+    let mut expires = Instant::now() + TIMEOUT;
+    loop {
+        tokio::select! {
+            result = &mut send => return result,
+            _ = ping.tick() => tx.try_send(Message::Heartbeat)?,
+            e = event(events) => {
+                if let Some(msg) = session.local(e?) {
+                    tx.try_send(msg)?;
+                }
+            }
+            frame = time::timeout_at(expires, reader.next()) => {
+                let Some(frame) = frame? else { return Ok(()) };
+                let frame = frame?;
+                let (msg, tail) = postcard::take_from_bytes(&frame)?;
+                ensure!(tail.is_empty(), "trailing frame data");
+                session.receive(msg)?;
+                expires = Instant::now() + TIMEOUT;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

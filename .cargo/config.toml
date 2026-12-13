@@ -1,0 +1,3 @@
+# Keep the self-contained musl target independent of the host's system linker.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
