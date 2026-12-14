@@ -23,7 +23,7 @@ mod scroll;
 use anyhow::{Context, Result};
 use discovery::Endpoint;
 use input::Platform;
-use position::{Layout, Position};
+use position::Position;
 use session::End;
 use std::time::Duration;
 use tokio::{
@@ -49,7 +49,7 @@ Omit OFFSET to share the full edge. Use 0 to align the tops or left edges.";
 
 async fn run(
     endpoint: Endpoint,
-    layout: Layout,
+    mut settings: session::Settings,
     mut platform: impl Platform,
     mut events: session::Receiver,
     stop: impl Future<Output = ()>,
@@ -70,7 +70,10 @@ async fn run(
         match connection {
             Ok(socket) => {
                 tracing::info!("peer connected");
-                match session::run(&mut platform, &mut events, layout, socket, &mut stop).await {
+                settings.legacy = socket.get_ref().1.alpn_protocol() == Some(tls::LEGACY);
+                match session::run(&mut platform, &mut events, &mut settings, socket, &mut stop)
+                    .await
+                {
                     Ok(End::Shutdown) => return Ok(()),
                     Ok(End::Disconnected) => {
                         tracing::info!("peer disconnected, waiting to reconnect")
@@ -145,7 +148,7 @@ async fn main() -> Result<()> {
     let _lock = lock::InstanceLock::acquire(&state.join("unified-input.lock"))?;
     if let Command::Set(position) = command {
         let mut peer = load()?;
-        peer.layout.position = position;
+        peer.layout.edit(position)?;
         peer.save(&peer_path)?;
         println!("{}", peer.layout);
         return Ok(());
@@ -174,7 +177,13 @@ async fn main() -> Result<()> {
     #[cfg(target_os = "linux")]
     let (platform, events, worker) = wayland::start(state, false);
     let endpoint = Endpoint::new(&key, peer).await?;
-    let session = run(endpoint, layout, platform, events, stop);
+    let session = run(
+        endpoint,
+        session::Settings::new(layout, peer_path),
+        platform,
+        events,
+        stop,
+    );
     #[cfg(target_os = "linux")]
     let session = async {
         tokio::select! { result = worker => result, result = session => result }

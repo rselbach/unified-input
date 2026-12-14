@@ -71,7 +71,7 @@ async fn paired_hosts_share_input_and_clipboard_then_recover_after_disconnect() 
     let (tx_a, rx_a) = mpsc::unbounded_channel();
     let server = tokio::spawn(crate::run(
         server,
-        Layout::paired(Side::Right),
+        Layout::paired(Side::Right).into(),
         a,
         rx_a,
         pending(),
@@ -83,7 +83,7 @@ async fn paired_hosts_share_input_and_clipboard_then_recover_after_disconnect() 
             let (stop, stopped) = tokio::sync::oneshot::channel();
             let client = tokio::spawn(crate::run(
                 Endpoint::new(&abed, troy.public_key()).await.unwrap(),
-                Layout::paired(Side::Left),
+                Layout::paired(Side::Left).into(),
                 b,
                 rx_b,
                 async { stopped.await.unwrap() },
@@ -258,15 +258,11 @@ async fn shutdown_sends_tls_close_and_abrupt_eof_discards_partial_input() {
         let (mut desktop, mut log) = Desktop::new(TROY);
         let (_tx, mut events) = mpsc::unbounded_channel();
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let session = run(
-            &mut desktop,
-            &mut events,
-            Layout::paired(Side::Right),
-            socket,
-            async {
-                let _ = stopped.await;
-            },
-        );
+        let mut settings = Settings::from(Layout::paired(Side::Right));
+        settings.legacy = true;
+        let session = run(&mut desktop, &mut events, &mut settings, socket, async {
+            let _ = stopped.await;
+        });
         let activity = async {
             let frame =
                 postcard::to_stdvec(&Message::Screen(ABED, Layout::paired(Side::Left))).unwrap();
@@ -311,13 +307,9 @@ async fn shutdown_does_not_wait_forever_for_a_blocked_write() {
     let stop = async {
         peer.read_u8().await.unwrap();
     };
-    let session = run(
-        &mut desktop,
-        &mut events,
-        Layout::paired(Side::Right),
-        socket,
-        stop,
-    );
+    let mut settings = Settings::from(Layout::paired(Side::Right));
+    settings.legacy = true;
+    let session = run(&mut desktop, &mut events, &mut settings, socket, stop);
     assert_eq!(
         time::timeout(Duration::from_secs(1), session)
             .await
@@ -341,14 +333,10 @@ async fn stalled_peer_cannot_hold_capture() {
         assert_eq!(log.recv().await, Some(Action::Capture));
         assert_eq!(log.recv().await, Some(Action::Release(TROY.center())));
     };
+    let mut settings = Settings::from(Layout::paired(Side::Right));
+    settings.legacy = true;
     let (result, ()) = tokio::join!(
-        run(
-            &mut a,
-            &mut rx,
-            Layout::paired(Side::Right),
-            socket,
-            pending()
-        ),
+        run(&mut a, &mut rx, &mut settings, socket, pending()),
         activity
     );
     assert_eq!(result.unwrap(), End::TimedOut);
@@ -363,7 +351,7 @@ async fn reject_oversized_frames_before_reading_payload() {
     let result = run(
         &mut a,
         &mut rx,
-        Layout::paired(Side::Left),
+        &mut Layout::paired(Side::Left).into(),
         socket,
         pending(),
     )
@@ -420,8 +408,8 @@ async fn one_host_positions_both_and_only_the_overlap_allows_crossing() {
     let (tx_b, mut rx_b) = mpsc::unbounded_channel();
     let (left, right) = tokio::io::duplex(1024);
     let layout = Layout {
-        paired: Side::Top,
         position: Some(crate::position::Position::parse("left", Some("50%")).unwrap()),
+        ..Layout::paired(Side::Top)
     };
     let activity = async {
         assert_eq!(log_a.recv().await, Some(Action::Side(Some(Side::Right))));
@@ -455,13 +443,17 @@ async fn one_host_positions_both_and_only_the_overlap_allows_crossing() {
         assert_eq!(log_a.recv().await, Some(Action::Release((-2, 22))));
         assert_eq!(log_b.recv().await, Some(Action::Inject(Input::Leave)));
     };
+    let mut local = Layout::paired(Side::Bottom).into();
+    let mut remote = layout.into();
     time::timeout(Duration::from_secs(2), async {
         tokio::select! {
-            result = run(&mut a, &mut rx_a, Layout::paired(Side::Bottom), left, pending()) => panic!("{result:?}"),
-            result = run(&mut b, &mut rx_b, layout, right, pending()) => panic!("{result:?}"),
+            result = run(&mut a, &mut rx_a, &mut local, left, pending()) => panic!("{result:?}"),
+            result = run(&mut b, &mut rx_b, &mut remote, right, pending()) => panic!("{result:?}"),
             _ = activity => (),
         }
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[test]
@@ -497,4 +489,125 @@ fn resizing_recalculates_offsets_and_releases_capture_if_overlap_disappears() {
         session.local(Event::Position((-1, 50))),
         Some(Message::Input(_, Input::Enter((0, -50))))
     ));
+}
+
+#[test]
+fn selected_monitors_route_only_the_chosen_edge_in_both_directions() {
+    let mut local = Layout::paired(Side::Right);
+    let mut position = crate::position::Position::parse("right", Some("0")).unwrap();
+    position.monitors = Some([2, 3]);
+    local.edit(Some(position)).unwrap();
+    let (mut desktop, mut log) = Desktop::new(TROY);
+    let mut session = Session::new(&mut desktop, local);
+    session.legacy = false;
+    session.monitors = vec![
+        Monitor {
+            id: 1,
+            bounds: ScreenGeometry { height: 25, ..TROY },
+        },
+        Monitor {
+            id: 2,
+            bounds: ScreenGeometry {
+                y: 25,
+                height: 25,
+                ..TROY
+            },
+        },
+    ];
+    let peer = Layout::paired(Side::Left);
+    let remote = vec![
+        Monitor {
+            id: 3,
+            bounds: ScreenGeometry { height: 50, ..ABED },
+        },
+        Monitor {
+            id: 4,
+            bounds: ScreenGeometry {
+                y: 0,
+                height: 50,
+                ..ABED
+            },
+        },
+    ];
+    session
+        .receive(Message::Desktop(ABED, peer, remote.clone()))
+        .unwrap();
+    assert_eq!(log.try_recv().unwrap(), Action::Side(Some(Side::Right)));
+    assert!(session.local(Event::Position((-1, 24))).is_none());
+    assert!(matches!(
+        session.local(Event::Position((-1, 26))),
+        Some(Message::Input(_, Input::Enter((0, -49))))
+    ));
+    assert_eq!(log.try_recv().unwrap(), Action::Capture);
+    assert!(matches!(
+        session.local(Event::Motion(-1, 5)),
+        Some(Message::Input(_, Input::Leave))
+    ));
+    assert_eq!(log.try_recv().unwrap(), Action::Release((-2, 31)));
+    let (here, there) = session.edges.unwrap();
+    let flipped = peer.merge(local);
+    assert_eq!(
+        flipped
+            .shared_edges(ABED, TROY, &remote, &session.monitors)
+            .unwrap(),
+        (there, here)
+    );
+    session.local(Event::Position((-1, 26)));
+    assert_eq!(log.try_recv().unwrap(), Action::Capture);
+    session
+        .receive(Message::Desktop(ABED, peer, vec![remote[1]]))
+        .unwrap();
+    assert_eq!(log.try_recv().unwrap(), Action::Release(TROY.center()));
+    assert_eq!(log.try_recv().unwrap(), Action::Side(None));
+    assert!(session.local(Event::Position((-1, 26))).is_none());
+}
+
+#[test]
+fn both_writers_converge_and_reset_cannot_resurrect_old_positions() {
+    let mut troy = Layout::paired(Side::Right);
+    let mut abed = Layout::paired(Side::Left);
+    troy.edit(Some(
+        crate::position::Position::parse("top", Some("35%")).unwrap(),
+    ))
+    .unwrap();
+    abed.edit(Some(
+        crate::position::Position::parse("bottom", None).unwrap(),
+    ))
+    .unwrap();
+    let winner = troy.merge(abed);
+    assert_eq!(winner, abed.merge(troy).flipped());
+    let mut other = winner.flipped();
+    other
+        .edit(Some(
+            crate::position::Position::parse("left", None).unwrap(),
+        ))
+        .unwrap();
+    assert_eq!(other.position, None);
+    assert_eq!(winner.merge(other), other.flipped());
+    assert_eq!(other.merge(winner), other);
+    assert_eq!(other.revision, 2);
+}
+
+#[test]
+fn legacy_screen_frames_keep_the_original_wire_format() {
+    let mut layout = Layout::paired(Side::Right);
+    layout
+        .edit(Some(
+            crate::position::Position::parse("top", Some("-25%")).unwrap(),
+        ))
+        .unwrap();
+    let frame = postcard::to_stdvec(&Message::Screen(TROY, layout)).unwrap();
+    let old = postcard::to_stdvec(&(
+        0u8,
+        TROY,
+        Side::Right,
+        Some((Side::Top, Some(crate::position::Offset::Percent(-25)))),
+    ))
+    .unwrap();
+    assert_eq!(frame, old);
+    let Message::Screen(_, decoded) = postcard::from_bytes(&old).unwrap() else {
+        panic!()
+    };
+    assert_eq!(decoded.position, layout.position);
+    assert_eq!(decoded.revision, 0);
 }

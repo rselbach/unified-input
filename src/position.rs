@@ -1,4 +1,4 @@
-use crate::input::{Point, ScreenGeometry, Side};
+use crate::input::{Monitor, Point, ScreenGeometry, Side};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -6,18 +6,38 @@ use serde::{Deserialize, Serialize};
 pub struct Layout {
     pub paired: Side,
     pub position: Option<Position>,
+    pub revision: u64,
+    // Keep percentages in the coordinate space of the computer that made the edit.
+    pub mirrored: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Position {
-    side: Side,
-    offset: Option<Offset>,
+    pub side: Side,
+    pub offset: Option<Offset>,
+    pub monitors: Option<[u32; 2]>,
+    // The diagram retains its alignment when the entire edges are shared.
+    pub proportional: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-enum Offset {
+pub enum Offset {
     Pixels(i16),
     Percent(i8),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct LegacyPosition(pub Side, pub Option<Offset>);
+
+impl From<LegacyPosition> for Position {
+    fn from(value: LegacyPosition) -> Self {
+        Self {
+            side: value.0,
+            offset: value.1,
+            proportional: value.1.is_none(),
+            monitors: None,
+        }
+    }
 }
 
 impl Position {
@@ -42,7 +62,12 @@ impl Position {
                 }
             })
             .transpose()?;
-        let position = Self { side, offset };
+        let position = Self {
+            side,
+            offset,
+            proportional: offset.is_none(),
+            monitors: None,
+        };
         position.validate()?;
         Ok(position)
     }
@@ -64,15 +89,23 @@ impl Position {
 
 impl std::fmt::Display for Layout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Some(Position { side, offset }) = self.position else {
+        let Some(position) = self.position else {
             return write!(f, "Paired edge: {:?} (no local override)", self.paired);
         };
-        write!(f, "Other computer: {side:?}")?;
+        let side = position.side;
+        if self.mirrored {
+            write!(f, "This computer: {side:?} relative to the paired computer")?;
+        } else {
+            write!(f, "Other computer: {side:?}")?;
+        }
+        if position.proportional {
+            return write!(f, ", full edge");
+        }
         let axis = match side {
             Side::Left | Side::Right => "vertical",
             Side::Top | Side::Bottom => "horizontal",
         };
-        match offset {
+        match position.offset {
             None => write!(f, ", full edge"),
             Some(Offset::Pixels(n)) => write!(f, ", {axis} offset {n} px"),
             Some(Offset::Percent(n)) => write!(f, ", {axis} offset {n}%"),
@@ -87,6 +120,7 @@ pub struct Edge {
     start: i32,
     end: i32,
     size: i32,
+    region: Option<ScreenGeometry>,
 }
 
 impl Edge {
@@ -96,7 +130,12 @@ impl Edge {
             start: 0,
             end: 1,
             size: 1,
+            region: None,
         }
+    }
+
+    pub fn region(self, desktop: ScreenGeometry) -> ScreenGeometry {
+        self.region.unwrap_or(desktop)
     }
 
     pub fn contains(self, g: ScreenGeometry, (x, y): Point) -> bool {
@@ -110,7 +149,8 @@ impl Edge {
 
     // The Wayland portal can report a different origin and scale than EIS.
     // Crop in the coordinate space that will actually receive the event.
-    pub fn crop(self, mut g: ScreenGeometry) -> ScreenGeometry {
+    pub fn crop(self, g: ScreenGeometry) -> ScreenGeometry {
+        let mut g = self.region(g);
         let (origin, length) = match self.side {
             Side::Left | Side::Right => (&mut g.y, &mut g.height),
             Side::Top | Side::Bottom => (&mut g.x, &mut g.width),
@@ -129,7 +169,85 @@ impl Layout {
         Self {
             paired,
             position: None,
+            revision: 0,
+            mirrored: false,
         }
+    }
+
+    pub fn edit(&mut self, position: Option<Position>) -> Result<()> {
+        if let Some(p) = position {
+            p.validate()?;
+        }
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .context("layout revision exhausted")?;
+        self.position = position
+            .filter(|p| p.side != self.paired || p.offset.is_some() || p.monitors.is_some());
+        self.mirrored = false;
+        Ok(())
+    }
+
+    pub fn flipped(mut self) -> Self {
+        self.paired = self.paired.opposite();
+        self.mirrored = !self.mirrored;
+        self
+    }
+
+    // Both computers choose the same writer on a simultaneous edit. An old
+    // unversioned position outranks an empty pre-upgrade pairing.
+    pub fn merge(self, peer: Self) -> Self {
+        let rank = |l: Self| {
+            let author = if l.mirrored {
+                l.paired.opposite()
+            } else {
+                l.paired
+            };
+            (
+                l.revision,
+                l.position.is_some(),
+                matches!(author, Side::Right | Side::Bottom),
+            )
+        };
+        if rank(peer) > rank(self) && (peer.revision != 0 || peer.position.is_some()) {
+            peer.flipped()
+        } else {
+            self
+        }
+    }
+
+    pub fn shared_edges(
+        self,
+        local: ScreenGeometry,
+        remote: ScreenGeometry,
+        here: &[Monitor],
+        there: &[Monitor],
+    ) -> Result<(Edge, Edge)> {
+        if self.mirrored {
+            let (a, b) = self.flipped().shared_edges(remote, local, there, here)?;
+            return Ok((b, a));
+        }
+        let Some(position) = self.position else {
+            return Ok((Edge::full(self.paired), Edge::full(self.paired.opposite())));
+        };
+        let Some([a, b]) = position.monitors else {
+            return position.edges(local, remote);
+        };
+        let select = |screens: &[Monitor], id, side| {
+            let screen = screens
+                .iter()
+                .find(|s| s.id == id)
+                .context("selected display unavailable")?;
+            ensure!(screen.exposed(side, screens), "display edge obstructed");
+            Ok::<_, anyhow::Error>(screen.bounds)
+        };
+        let a = select(here, a, position.side)?;
+        let b = select(there, b, position.side.opposite())?;
+        let (mut left, mut right) = position.edges(a, b)?;
+        // Whole desktops still use the capture platform's own coordinate space.
+        left.region = (a != local).then_some(a);
+        right.region = (b != remote).then_some(b);
+        Ok((left, right))
     }
 
     pub fn edges(
@@ -157,7 +275,7 @@ impl Position {
     fn edges(self, local: ScreenGeometry, remote: ScreenGeometry) -> Result<(Edge, Edge)> {
         self.validate()?;
         let side = self.side;
-        let Some(offset) = self.offset else {
+        let Some(offset) = self.offset.filter(|_| !self.proportional) else {
             return Ok((Edge::full(side), Edge::full(side.opposite())));
         };
         let size = |g: ScreenGeometry| {
@@ -184,12 +302,14 @@ impl Position {
                 start,
                 end,
                 size: a,
+                region: None,
             },
             Edge {
                 side: side.opposite(),
                 start: start - shift,
                 end: end - shift,
                 size: b,
+                region: None,
             },
         ))
     }
@@ -240,8 +360,8 @@ mod tests {
         }
         assert!(Position::parse("diagonal", None).is_err());
         let layout = Layout {
-            paired: Side::Right,
             position: Some(Position::parse("bottom", Some("10")).unwrap()),
+            ..Layout::paired(Side::Right)
         };
         let peer = Layout {
             paired: Side::Left,

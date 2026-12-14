@@ -1,4 +1,4 @@
-use crate::input::{Event, Events, ScreenGeometry};
+use crate::input::{Event, Events, Monitor, ScreenGeometry};
 use anyhow::{Result, bail};
 use objc2_core_foundation::*;
 use objc2_core_graphics::*;
@@ -43,7 +43,7 @@ pub fn scroll_scaling() -> f64 {
 #[derive(Clone)]
 pub struct Displays {
     pub bounds: ScreenGeometry,
-    screens: Vec<ScreenGeometry>,
+    pub monitors: Vec<Monitor>,
 }
 
 impl Displays {
@@ -62,24 +62,26 @@ impl Displays {
         } else {
             ids.truncate(count as usize);
         }
-        let screens = ids
-            .into_iter()
-            .map(|id| CGDisplayBounds(id))
-            .map(|r| ScreenGeometry {
+        let mut monitors = Vec::new();
+        for id in ids {
+            let r = CGDisplayBounds(id);
+            let bounds = ScreenGeometry {
                 x: r.origin.x as i16,
                 y: r.origin.y as i16,
                 width: r.size.width as i16,
                 height: r.size.height as i16,
-            })
-            .filter(|g| g.width > 0 && g.height > 0)
-            .collect();
-        Self::from_screens(screens)
+            };
+            if bounds.valid() && !monitors.iter().any(|m: &Monitor| m.bounds == bounds) {
+                monitors.push(Monitor { id, bounds });
+            }
+        }
+        Self::from_monitors(monitors)
     }
 
-    fn from_screens(screens: Vec<ScreenGeometry>) -> Self {
-        let bounds = screens
+    fn from_monitors(monitors: Vec<Monitor>) -> Self {
+        let bounds = monitors
             .iter()
-            .copied()
+            .map(|m| m.bounds)
             .reduce(|a, b| {
                 let x = a.x.min(b.x);
                 let y = a.y.min(b.y);
@@ -100,13 +102,13 @@ impl Displays {
                 width: 0,
                 height: 0,
             });
-        Self { bounds, screens }
+        Self { bounds, monitors }
     }
 
     pub fn clamp(&self, x: i16, y: i16) -> (i16, i16) {
-        self.screens
+        self.monitors
             .iter()
-            .map(|s| s.clamp(x, y))
+            .map(|s| s.bounds.clamp(x, y))
             .min_by_key(|&(a, b)| {
                 (i64::from(a) - i64::from(x)).pow(2) + (i64::from(b) - i64::from(y)).pow(2)
             })
@@ -166,11 +168,11 @@ unsafe extern "C-unwind" fn reconfigure(
 
 fn refresh(displays: &SharedDisplays, events: Option<&Events>) {
     let next = Displays::query();
-    if next.screens.is_empty() {
+    if next.monitors.is_empty() {
         return;
     }
     let mut current = displays.lock().unwrap();
-    if current.bounds != next.bounds
+    if current.monitors != next.monitors
         && let Some(tx) = events
     {
         let _ = tx.send(Event::ShapeChanged(next.bounds));
@@ -183,18 +185,24 @@ mod tests {
     use super::*;
     #[test]
     fn display_union_and_gaps() {
-        let d = Displays::from_screens(vec![
-            ScreenGeometry {
-                x: -800,
-                y: -100,
-                width: 800,
-                height: 600,
+        let d = Displays::from_monitors(vec![
+            Monitor {
+                id: 1,
+                bounds: ScreenGeometry {
+                    x: -800,
+                    y: -100,
+                    width: 800,
+                    height: 600,
+                },
             },
-            ScreenGeometry {
-                x: 0,
-                y: 0,
-                width: 1200,
-                height: 900,
+            Monitor {
+                id: 2,
+                bounds: ScreenGeometry {
+                    x: 0,
+                    y: 0,
+                    width: 1200,
+                    height: 900,
+                },
             },
         ]);
         assert_eq!(

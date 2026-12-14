@@ -19,10 +19,87 @@ const FRAME_LIMIT: usize = CLIPBOARD_LIMIT + 32;
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Message {
-    Screen(ScreenGeometry, Layout),
+    Screen(ScreenGeometry, #[serde(with = "legacy")] Layout),
     Input(u64, Input),
     Clipboard(Clipboard),
     Heartbeat,
+    Desktop(ScreenGeometry, Layout, Vec<Monitor>),
+}
+
+// Keep the v3 frame unchanged during a rolling upgrade.
+mod legacy {
+    use super::*;
+    use crate::position::LegacyPosition;
+    pub fn serialize<S: serde::Serializer>(layout: &Layout, s: S) -> Result<S::Ok, S::Error> {
+        let p = layout
+            .position
+            .filter(|p| !layout.mirrored && p.monitors.is_none());
+        (
+            layout.paired,
+            p.map(|p| LegacyPosition(p.side, p.offset.filter(|_| !p.proportional))),
+        )
+            .serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Layout, D::Error> {
+        let (paired, p) = <(Side, Option<LegacyPosition>)>::deserialize(d)?;
+        Ok(Layout {
+            position: p.map(Into::into),
+            ..Layout::paired(paired)
+        })
+    }
+}
+
+pub struct Settings {
+    layout: Layout,
+    pub legacy: bool,
+    file: Option<std::path::PathBuf>,
+}
+
+impl Settings {
+    pub fn new(layout: Layout, file: std::path::PathBuf) -> Self {
+        Self {
+            layout,
+            file: Some(file),
+            legacy: false,
+        }
+    }
+
+    fn save(&mut self, layout: Layout) -> Result<()> {
+        if self.layout != layout {
+            if let Some(file) = &self.file {
+                let mut peer = crate::pair::Peer::load(file)?;
+                ensure!(
+                    peer.layout == self.layout,
+                    "saved pairing changed during sharing"
+                );
+                peer.layout = layout;
+                peer.save(file)?;
+            }
+            self.layout = layout;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl From<Layout> for Settings {
+    fn from(layout: Layout) -> Self {
+        Self {
+            layout,
+            legacy: false,
+            file: None,
+        }
+    }
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub struct Connection<'a> {
+    pub layout: Layout,
+    pub screen: ScreenGeometry,
+    pub peer: Layout,
+    pub monitors: &'a [Monitor],
+    pub remote_monitors: &'a [Monitor],
+    pub legacy: bool,
 }
 
 pub type Receiver = mpsc::UnboundedReceiver<Event>;
@@ -59,6 +136,9 @@ struct Session<'a, P: Platform> {
     layout: Layout,
     screen: Option<(ScreenGeometry, Layout)>,
     announced: ScreenGeometry,
+    monitors: Vec<Monitor>,
+    remote_monitors: Vec<Monitor>,
+    legacy: bool,
     edges: Option<(Edge, Edge)>,
     focus: Focus,
     turn: u64,
@@ -75,6 +155,9 @@ impl<'a, P: Platform> Session<'a, P> {
     fn new(platform: &'a mut P, layout: Layout) -> Self {
         Self {
             announced: platform.geometry(),
+            monitors: platform.monitors(),
+            remote_monitors: Vec::new(),
+            legacy: true,
             platform,
             layout,
             screen: None,
@@ -94,12 +177,34 @@ impl<'a, P: Platform> Session<'a, P> {
         }
     }
 
+    fn announcement(&self) -> Message {
+        if self.legacy {
+            Message::Screen(self.announced, self.layout)
+        } else {
+            Message::Desktop(self.announced, self.layout, self.monitors.clone())
+        }
+    }
+
     fn refresh_edges(&mut self) {
         let Some((remote, peer)) = self.screen else {
             return;
         };
         self.edges = if self.announced.valid() {
-            match self.layout.edges(self.announced, peer, remote) {
+            let result = if self.legacy {
+                let mut local = self.layout;
+                if local.mirrored || local.position.is_some_and(|p| p.monitors.is_some()) {
+                    local.position = None;
+                }
+                local.edges(self.announced, peer, remote)
+            } else {
+                self.layout.shared_edges(
+                    self.announced,
+                    remote,
+                    &self.monitors,
+                    &self.remote_monitors,
+                )
+            };
+            match result {
                 Ok(edges) => Some(edges),
                 Err(e) => {
                     tracing::warn!("pointer sharing disabled: {e}");
@@ -113,7 +218,14 @@ impl<'a, P: Platform> Session<'a, P> {
             self.reset();
         }
         self.platform.set_edge(self.edges.map(|(local, _)| local));
-        self.platform.connection(self.screen);
+        self.platform.connection(Some(Connection {
+            layout: self.layout,
+            screen: remote,
+            peer,
+            monitors: &self.monitors,
+            remote_monitors: &self.remote_monitors,
+            legacy: self.legacy,
+        }));
     }
 
     fn local(&mut self, event: Event) -> Option<Message> {
@@ -121,8 +233,9 @@ impl<'a, P: Platform> Session<'a, P> {
             Event::Clipboard(data) if data.valid() => return Some(Message::Clipboard(data)),
             Event::ShapeChanged(g) => {
                 self.announced = g;
+                self.monitors = self.platform.monitors();
                 self.refresh_edges();
-                return Some(Message::Screen(g, self.layout));
+                return Some(self.announcement());
             }
             _ => {}
         }
@@ -134,7 +247,7 @@ impl<'a, P: Platform> Session<'a, P> {
             (Event::Position((x, y)), Focus::Local | Focus::Receiving)
                 if local.valid()
                     && self.platform.geometry().valid()
-                    && side.distance(local, x.into(), y.into()) <= 0
+                    && side.distance(here.region(local), x.into(), y.into()) == 0
                     && here.contains(local, (x, y))
                     && self.platform.capture() =>
             {
@@ -148,15 +261,18 @@ impl<'a, P: Platform> Session<'a, P> {
                 Input::Enter(cursor)
             }
             (Event::Motion(dx, dy), Focus::Sending { cursor, buttons }) => {
+                let back = side.opposite();
+                let destination = there.region(remote);
+                let inside = back.distance(destination, cursor.0.into(), cursor.1.into()) >= 0;
                 let (x, y) = (
                     i32::from(cursor.0) + i32::from(dx),
                     i32::from(cursor.1) + i32::from(dy),
                 );
                 *cursor = remote.clamp(cursor.0.saturating_add(dx), cursor.1.saturating_add(dy));
-                let back = side.opposite();
                 if *buttons == 0
                     && local.valid()
-                    && back.distance(remote, x, y) < 0
+                    && inside
+                    && back.distance(destination, x, y) < 0
                     && there.contains(remote, *cursor)
                 {
                     self.platform.release(back.entry(
@@ -190,21 +306,51 @@ impl<'a, P: Platform> Session<'a, P> {
         Some(Message::Input(self.turn, input))
     }
 
+    fn update_screen(&mut self, g: ScreenGeometry, peer: Layout) {
+        self.screen = Some((g, peer));
+        if let Focus::Sending { cursor, .. } = &mut self.focus {
+            *cursor = g.clamp(cursor.0, cursor.1);
+        }
+        self.refresh_edges();
+    }
+
     fn receive(&mut self, message: Message) -> Result<()> {
         match message {
             Message::Heartbeat => (),
             Message::Clipboard(data) if data.valid() => self.platform.set_clipboard(data),
-            Message::Screen(g, peer) => {
+            Message::Desktop(g, peer, monitors) => {
+                ensure!(
+                    !self.legacy && g.valid() && peer.paired == self.layout.paired.opposite(),
+                    "invalid desktop"
+                );
+                ensure!(monitors.len() <= 64, "too many displays");
+                for (i, m) in monitors.iter().enumerate() {
+                    let b = m.bounds;
+                    ensure!(
+                        b.valid()
+                            && g.clamp(b.x, b.y) == (b.x, b.y)
+                            && i32::from(b.x) + i32::from(b.width)
+                                <= i32::from(g.x) + i32::from(g.width)
+                            && i32::from(b.y) + i32::from(b.height)
+                                <= i32::from(g.y) + i32::from(g.height)
+                            && monitors[..i].iter().all(|other| other.id != m.id),
+                        "invalid display bounds"
+                    );
+                }
+                if let Some(p) = peer.position {
+                    p.validate()?;
+                }
+                self.layout = self.layout.merge(peer);
+                self.remote_monitors = monitors;
+                self.update_screen(g, peer);
+            }
+            Message::Screen(g, peer) if self.legacy => {
                 ensure!(
                     peer.paired == self.layout.paired.opposite(),
                     "inconsistent screen layout"
                 );
                 ensure!(g.valid(), "remote display unavailable");
-                self.screen = Some((g, peer));
-                if let Focus::Sending { cursor, .. } = &mut self.focus {
-                    *cursor = g.clamp(cursor.0, cursor.1);
-                }
-                self.refresh_edges();
+                self.update_screen(g, peer);
             }
             Message::Input(turn, _) if turn < self.turn => (),
             Message::Input(turn, input) => {
@@ -249,7 +395,7 @@ pub enum End {
 pub async fn run(
     platform: &mut impl Platform,
     events: &mut Receiver,
-    layout: Layout,
+    settings: &mut Settings,
     socket: impl AsyncRead + AsyncWrite + Unpin,
     stop: impl Future<Output = ()>,
 ) -> Result<End> {
@@ -263,7 +409,7 @@ pub async fn run(
     let mut writer = FramedWrite::new(writer, codec());
     let result = tokio::select! {
         _ = stop => Ok(End::Shutdown),
-        result = exchange(platform, events, layout, reader, &mut writer) => result.map(|_| End::Disconnected),
+        result = exchange(platform, events, settings, reader, &mut writer) => result.map(|_| End::Disconnected),
     };
     if let Err(error) = result {
         use std::io::ErrorKind::*;
@@ -290,11 +436,12 @@ pub async fn run(
 async fn exchange(
     platform: &mut impl Platform,
     events: &mut Receiver,
-    layout: Layout,
+    settings: &mut Settings,
     mut reader: FramedRead<impl AsyncRead + Unpin, LengthDelimitedCodec>,
     writer: &mut FramedWrite<impl AsyncWrite + Unpin, LengthDelimitedCodec>,
 ) -> Result<()> {
-    let mut session = Session::new(platform, layout);
+    let mut session = Session::new(platform, settings.layout);
+    session.legacy = settings.legacy;
     // Keep reading while a large clipboard is in flight in either direction.
     // On overload end capture instead of silently dropping a key release.
     let (tx, mut rx) = mpsc::channel::<Message>(256);
@@ -307,7 +454,7 @@ async fn exchange(
     };
     tokio::pin!(send);
     if session.announced.valid() {
-        tx.try_send(Message::Screen(session.announced, layout))?;
+        tx.try_send(session.announcement())?;
     }
     let mut ping = time::interval(HEARTBEAT);
     let mut expires = Instant::now() + TIMEOUT;
@@ -326,6 +473,7 @@ async fn exchange(
                 let (msg, tail) = postcard::take_from_bytes(&frame)?;
                 ensure!(tail.is_empty(), "trailing frame data");
                 session.receive(msg)?;
+                settings.save(session.layout).context(PlatformStopped)?;
                 expires = Instant::now() + TIMEOUT;
             }
         }

@@ -48,11 +48,21 @@ impl Peer {
         let bytes = fs::read(path)?;
         let (record, extra) = bytes.split_at_checked(34).context("invalid peer record")?;
         let mut peer = Self::decode(record)?;
-        if !extra.is_empty() {
-            let (position, tail) = postcard::take_from_bytes::<crate::position::Position>(extra)?;
+        if let Some(bytes) = extra.strip_prefix(&[255]) {
+            let (layout, tail) = postcard::take_from_bytes::<Layout>(bytes)?;
+            ensure!(
+                tail.is_empty() && layout.paired == peer.layout.paired,
+                "invalid layout record"
+            );
+            peer.layout = layout;
+        } else if !extra.is_empty() {
+            let (position, tail) =
+                postcard::take_from_bytes::<crate::position::LegacyPosition>(extra)?;
             ensure!(tail.is_empty(), "invalid saved position");
+            peer.layout.position = Some(position.into());
+        }
+        if let Some(position) = peer.layout.position {
             position.validate()?;
-            peer.layout.position = Some(position);
         }
         Ok(peer)
     }
@@ -61,8 +71,10 @@ impl Peer {
         let mut file =
             tempfile::NamedTempFile::new_in(path.parent().context("missing peer directory")?)?;
         file.write_all(&self.encode()?)?;
-        if let Some(position) = self.layout.position {
-            file.write_all(&postcard::to_stdvec(&position)?)?;
+        if self.layout != Layout::paired(self.layout.paired) {
+            // No legacy position can start with 255 (the first byte is a Side).
+            file.write_all(&[255])?;
+            file.write_all(&postcard::to_stdvec(&self.layout)?)?;
         }
         file.persist(path)?;
         Ok(())

@@ -30,11 +30,18 @@ Switching it off stops the local helper and leaves the menu available.
 Each launch starts with sharing off. The local build is ad hoc signed, so
 macOS may ask you to grant access again after rebuilding.
 
-In **Arrange Displays…**, drag the paired computer to match your desk.
-The blue line shows where the pointer crosses. Use the arrow keys for
-fine adjustments or **Use full edge** for proportional mapping. **Done**
-restarts sharing if it was on. **Reset to Pairing** removes the local
-override. Set the position on only one computer.
+Open **Arrange Displays…** on either Mac. Drag the paired desktop to
+match your desk, or use the arrow keys for fine adjustments. On a Mac with
+multiple displays, click a display with a free edge facing the other Mac
+to limit crossing to that display. The screens on each Mac move as a group.
+
+The blue lines mark the crossing. **Use full edge** maps the entire selected
+edges proportionally. Turn it off to cross only where they overlap. **Done**
+briefly reconnects sharing and syncs the arrangement. **Reset to Pairing**
+restores the original sides and full desktop edges on both computers.
+
+Update both computers for display selection and two-way editing. With an
+older peer, sharing uses the previous whole-desktop layout protocol.
 
 Run `./macOS/test.sh` to test the app against two temporary identities
 on loopback with simulated desktops.
@@ -90,10 +97,11 @@ boundary. Each computer’s displays count as one desktop.
   `-99%` to `99%`. Percentages adjust when the desktop changes size.
 - `position left 0` aligns the tops. `position left` uses the full edges.
 
-Run `unified-input position` to see what’s saved locally. Set the position
-on only one computer and keep some overlap, or pointer sharing pauses.
-Run `unified-input position reset` on the computer you adjusted to restore
-the original pairing without entering another code.
+Run `unified-input position` to see the saved arrangement. Keep some overlap
+or pointer sharing pauses. Run `unified-input position reset` on either
+computer to restore the original pairing. Changes sync when both computers
+reconnect. If both edit offline, the higher revision wins, with ties broken
+by the original pairing sides.
 
 ## Start sharing from the command line
 

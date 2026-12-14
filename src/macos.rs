@@ -44,7 +44,7 @@ fn current_flags() -> u64 {
     CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState).0
 }
 
-type Report = fn(ScreenGeometry, Option<(ScreenGeometry, crate::position::Layout)>);
+type Report = fn(ScreenGeometry, Option<crate::session::Connection<'_>>);
 
 struct Mac {
     report: Option<Report>,
@@ -93,10 +93,13 @@ impl Mac {
     }
 }
 impl Platform for Mac {
-    fn connection(&mut self, remote: Option<(ScreenGeometry, crate::position::Layout)>) {
+    fn connection(&mut self, remote: Option<crate::session::Connection<'_>>) {
         if let Some(report) = self.report {
             report(self.geometry(), remote);
         }
+    }
+    fn monitors(&self) -> Vec<Monitor> {
+        self.displays.lock().unwrap().monitors.clone()
     }
     fn geometry(&self) -> ScreenGeometry {
         self.displays.lock().unwrap().bounds

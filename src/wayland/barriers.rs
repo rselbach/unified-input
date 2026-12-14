@@ -247,8 +247,8 @@ mod tests {
             height: 100,
         };
         let layout = Layout {
-            paired: Top,
             position: Some(Position::parse("top", Some("75%")).unwrap()),
+            ..Layout::paired(Top)
         };
         let (edge, _) = layout
             .edges(logical, Layout::paired(Bottom), logical)

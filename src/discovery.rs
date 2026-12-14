@@ -161,7 +161,10 @@ impl Endpoint {
             }
         };
         ensure!(
-            socket.get_ref().1.alpn_protocol() == Some(tls::PROTOCOL),
+            matches!(
+                socket.get_ref().1.alpn_protocol(),
+                Some(tls::PROTOCOL | tls::LEGACY)
+            ),
             "incompatible peer"
         );
         Ok(socket)

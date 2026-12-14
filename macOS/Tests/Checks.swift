@@ -63,12 +63,32 @@ struct Checks {
         troy.arrange(position)
         try await until { troy.connected && abed.displays.other?.position == position }
         precondition(troy.layout?.position == position)
+        precondition(
+            abed.displays.position(abed.layout!) == Position(side: .bottom, offset: Offset(pixels: 288)))
+        precondition(abed.displays.remoteMonitors.count == 2 && !abed.displays.legacy)
+        configure("abed")
+        let changed = Position(side: .left, offset: Offset(percent: 15), monitors: [1, 721])
+        abed.arrange(changed)
+        try await until { abed.connected && troy.layout?.position == changed && troy.connected }
+        precondition(
+            troy.displays.position(troy.layout!)
+                == Position(side: .right, offset: Offset(pixels: -135), monitors: [721, 1]))
+        precondition(troy.issue == nil && abed.issue == nil)
+        configure("troy")
+        troy.arrange(nil)
+        try await until { troy.connected && abed.connected && abed.layout?.position == nil }
+        precondition(troy.layout?.revision == 3 && abed.layout?.revision == 3)
         allowed = false
         troy.toggle()
         try await until { !troy.busy && !abed.connected }
         precondition(prompts == 4 && !troy.sharing && abed.sharing)
         abed.toggle()
         try await until { !abed.busy }
+        configure("abed")
+        abed.refresh()
+        try await until { !abed.busy }
+        precondition(abed.layout?.revision == 3 && abed.layout?.position == nil)
+        configure("troy")
         for setting: Position? in [
             Position(side: .left), Position(side: .left, offset: Offset(percent: 0)),
             Position(side: .bottom, offset: Offset(pixels: 80)), nil,
@@ -77,7 +97,7 @@ struct Checks {
             try await until { !troy.busy }
             troy.refresh()
             try await until { !troy.busy }
-            precondition(troy.layout == Layout(paired: .right, position: setting) && !troy.sharing)
+            precondition(troy.layout?.paired == .right && troy.layout?.position == setting && !troy.sharing)
         }
         print("Permission checks, pairing, sharing, reconnect, position and reset passed.")
     }
@@ -87,8 +107,8 @@ struct Checks {
         let screens = Displays(local: size, remote: size)
         let right = Position(side: .right)
         for (end, side) in [
-            (CGSize(width: -162, height: 0), Side.left), (.zero, .right),
-            (CGSize(width: -81, height: -51), .top), (CGSize(width: -81, height: 51), .bottom),
+            (CGSize(width: -488, height: 0), Side.left), (.zero, .right),
+            (CGSize(width: -244, height: -153), .top), (CGSize(width: -244, height: 153), .bottom),
         ] {
             let drag = right.dragged(end, screens: screens)
             precondition(drag == Position(side: side))
@@ -99,10 +119,32 @@ struct Checks {
         pos.adjust(-99, screens: different)
         precondition(pos.offset?.percent == -49 && different.overlaps(pos))
         let zero = Diagram(different, Position(side: .right, offset: Offset(percent: 0)))
-        precondition(zero.seam.height * 2 == Diagram(different, right).seam.height)
-        let remote = Layout(paired: .left, position: Position(side: .right, offset: Offset(percent: 10)))
-        let inverted = Displays(local: size, remote: different.remote, other: remote).position(
-            Layout(paired: .right))
-        precondition(inverted == Position(side: .left, offset: Offset(pixels: -45)))
+        let full = Diagram(different, right)
+        precondition(zero.home == full.home && zero.peer == full.peer)
+        precondition(zero.seams[0].height * 2 == full.seams[0].height)
+        var shifted = Position(side: .right, offset: Offset(percent: 33))
+        let before = Diagram(different, shifted)
+        shifted.useFullEdge(true)
+        let after = Diagram(different, shifted)
+        precondition(before.home == after.home && before.peer == after.peer && before.seams != after.seams)
+        shifted.useFullEdge(false)
+        precondition(shifted.offset?.percent == 33 && !shifted.proportional)
+        let remote = Layout(
+            paired: .left, position: Position(side: .right, offset: Offset(percent: 10)), mirrored: true)
+        precondition(different.position(remote) == Position(side: .left, offset: Offset(pixels: -45)))
+        let wide = Displays(
+            local: CGSize(width: 5120, height: 2560), remote: CGSize(width: 1728, height: 1117),
+            monitors: [
+                Monitor(id: 1, bounds: Screen(x: 0, y: 0, width: 5120, height: 1280)),
+                Monitor(id: 2, bounds: Screen(x: 0, y: 1280, width: 5120, height: 1280)),
+            ],
+            remoteMonitors: [Monitor(id: 3, bounds: Screen(x: 0, y: 0, width: 1728, height: 1117))])
+        let lower = Position(side: .left).selecting(2, other: false, screens: wide)!
+        precondition(lower.monitors == [2, 3])
+        let diagram = Diagram(wide, lower)
+        precondition(abs(diagram.peer.minY - diagram.frame(wide.monitors[1], other: false).minY) < 0.01)
+        precondition(diagram.seams.count == 2 && diagram.seams[0].height > diagram.seams[1].height)
+        precondition(Position(side: .top).selecting(2, other: false, screens: wide) == nil)
+        precondition(!wide.overlaps(Position(side: .left, monitors: [4, 3])))
     }
 }

@@ -85,7 +85,7 @@ impl Pair {
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_client_cert_verifier(Arc::new(self))
             .with_cert_resolver(Arc::new(resolver));
-        config.alpn_protocols = vec![PROTOCOL.to_vec()];
+        config.alpn_protocols = vec![PROTOCOL.to_vec(), LEGACY.to_vec()];
         Ok(TlsAcceptor::from(Arc::new(config)))
     }
 
@@ -96,7 +96,7 @@ impl Pair {
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(self))
             .with_client_cert_resolver(Arc::new(resolver));
-        config.alpn_protocols = vec![PROTOCOL.to_vec()];
+        config.alpn_protocols = vec![PROTOCOL.to_vec(), LEGACY.to_vec()];
         Ok(TlsConnector::from(Arc::new(config)))
     }
 
@@ -108,7 +108,8 @@ impl Pair {
     }
 }
 
-pub const PROTOCOL: &[u8] = b"unified-input/3";
+pub const PROTOCOL: &[u8] = b"unified-input/4";
+pub const LEGACY: &[u8] = b"unified-input/3";
 
 // Rustls requires the same proof-of-possession methods for both roles.
 macro_rules! signatures {

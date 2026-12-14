@@ -5,7 +5,8 @@ use crate::{
     input::{ScreenGeometry, Side},
     lock::InstanceLock,
     pair, paths,
-    position::{Layout, Position},
+    position::Position,
+    session::{Connection, Settings},
     tls,
 };
 use anyhow::{Context, Result};
@@ -27,9 +28,10 @@ fn send(event: Value) {
     let _ = writeln!(io::stdout().lock(), "{event}");
 }
 
-fn connection(local: ScreenGeometry, remote: Option<(ScreenGeometry, Layout)>) {
+fn connection(local: ScreenGeometry, remote: Option<Connection<'_>>) {
     match remote {
-        Some((screen, peer)) => send(json!({"local":local, "remote":screen, "peer":peer})),
+        Some(c) => send(json!({"local":local, "remote":c.screen, "peer":c.peer,
+        "layout":c.layout, "monitors":c.monitors, "remoteMonitors":c.remote_monitors,"legacy":c.legacy})),
         None => send(json!({"waiting":true})),
     }
 }
@@ -57,10 +59,7 @@ async fn request() -> Result<()> {
     let _lock = InstanceLock::acquire(&paths::state()?.join("unified-input.lock"))?;
     if let Request::Position { position } = request {
         let mut peer = load()?;
-        if let Some(p) = position {
-            p.validate()?;
-        }
-        peer.layout.position = position;
+        peer.layout.edit(position)?;
         peer.save(&file)?;
         send(json!({"layout":peer.layout}));
         return Ok(());
@@ -81,9 +80,15 @@ async fn request() -> Result<()> {
             #[cfg(test)]
             let (platform, events) = test_desktop();
             let endpoint = Endpoint::new(&key, peer.key).await?;
-            return crate::run(endpoint, peer.layout, platform, events, async {
-                let _ = stop.await;
-            })
+            return crate::run(
+                endpoint,
+                Settings::new(peer.layout, file),
+                platform,
+                events,
+                async {
+                    let _ = stop.await;
+                },
+            )
             .await;
         }
         Request::Invite { side } => (Some(side), String::new()),
@@ -117,7 +122,20 @@ fn test_desktop() -> (impl crate::input::Platform, crate::session::Receiver) {
                 height: 900,
             }
         }
-        fn connection(&mut self, remote: Option<(ScreenGeometry, Layout)>) {
+        fn monitors(&self) -> Vec<Monitor> {
+            [0, 720]
+                .into_iter()
+                .map(|x| Monitor {
+                    id: x as u32 + 1,
+                    bounds: ScreenGeometry {
+                        x,
+                        width: 720,
+                        ..self.geometry()
+                    },
+                })
+                .collect()
+        }
+        fn connection(&mut self, remote: Option<Connection<'_>>) {
             connection(self.geometry(), remote);
         }
         fn set_edge(&mut self, _: Option<crate::position::Edge>) {}

@@ -51,6 +51,53 @@ impl ScreenGeometry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Monitor {
+    pub id: u32,
+    pub bounds: ScreenGeometry,
+}
+
+impl Monitor {
+    pub fn exposed(self, side: Side, screens: &[Self]) -> bool {
+        let a = self.bounds;
+        !screens.iter().any(|s| {
+            let b = s.bounds;
+            let (x, y, w, h) = (
+                i32::from(a.x),
+                i32::from(a.y),
+                i32::from(a.width),
+                i32::from(a.height),
+            );
+            let (u, v, r, t) = (
+                i32::from(b.x),
+                i32::from(b.y),
+                i32::from(b.width),
+                i32::from(b.height),
+            );
+            match side {
+                Side::Left | Side::Right => {
+                    y < v + t
+                        && v < y + h
+                        && if side == Side::Left {
+                            u + r == x
+                        } else {
+                            x + w == u
+                        }
+                }
+                Side::Top | Side::Bottom => {
+                    x < u + r
+                        && u < x + w
+                        && if side == Side::Top {
+                            v + t == y
+                        } else {
+                            y + h == v
+                        }
+                }
+            }
+        })
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Side {
     Left,
@@ -145,7 +192,13 @@ pub enum Event {
 pub type Events = tokio::sync::mpsc::UnboundedSender<Event>;
 
 pub trait Platform {
-    fn connection(&mut self, _remote: Option<(ScreenGeometry, crate::position::Layout)>) {}
+    fn monitors(&self) -> Vec<Monitor> {
+        vec![Monitor {
+            id: 0,
+            bounds: self.geometry(),
+        }]
+    }
+    fn connection(&mut self, _remote: Option<crate::session::Connection<'_>>) {}
     fn geometry(&self) -> ScreenGeometry;
     // Portal capture zones and EIS absolute coordinates may differ.
     fn capture_geometry(&self) -> ScreenGeometry {

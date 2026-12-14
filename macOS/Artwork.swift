@@ -103,7 +103,7 @@ struct DisplayMap: View {
 
     var body: some View {
         let side = position.side
-        let length = displays.lengths(side).0
+        let length = displays.lengths(position).0
         let fraction = (position.offset?.distance(length) ?? 0) / max(1, length)
         let shift = min(1, max(-1, fraction)) * (side.stacked ? 46 : 27)
         let layout = side.stacked ? AnyLayout(VStackLayout(spacing: 4)) : AnyLayout(HStackLayout(spacing: 8))

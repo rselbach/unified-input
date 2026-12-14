@@ -38,39 +38,115 @@ struct Offset: Codable, Equatable {
 struct Position: Codable, Equatable {
     var side: Side
     var offset: Offset?
+    var monitors: [UInt32]?
+    var proportional: Bool
+
+    init(side: Side, offset: Offset? = nil, monitors: [UInt32]? = nil) {
+        self.side = side
+        self.offset = offset
+        self.monitors = monitors
+        proportional = offset == nil
+    }
+
+    mutating func useFullEdge(_ full: Bool) {
+        proportional = full
+        if !full && offset == nil { offset = Offset(percent: 0) }
+        if full && (offset?.percent == 0 || offset?.pixels == 0) { offset = nil }
+    }
 }
 
 struct Layout: Decodable, Equatable {
     var paired: Side
     var position: Position?
+    var revision: UInt64 = 0
+    var mirrored = false
     var effective: Position { position ?? Position(side: paired) }
 }
 
 struct Screen: Decodable {
-    let width, height: CGFloat
+    let x, y, width, height: CGFloat
     var size: CGSize { CGSize(width: width, height: height) }
+}
+
+struct Monitor: Decodable, Identifiable {
+    let id: UInt32
+    let bounds: Screen
+    var rect: CGRect { CGRect(x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height) }
+
+    static func normalized(_ monitors: [Monitor], in desktop: Screen) -> [Monitor] {
+        monitors.map { m in
+            Monitor(
+                id: m.id,
+                bounds: Screen(
+                    x: m.bounds.x - desktop.x, y: m.bounds.y - desktop.y,
+                    width: m.bounds.width, height: m.bounds.height))
+        }
+    }
+
+    func exposed(_ side: Side, among screens: [Monitor]) -> Bool {
+        var strip = rect
+        switch side {
+        case .left:
+            strip.origin.x -= 1
+            strip.size.width = 1
+        case .right:
+            strip.origin.x = rect.maxX
+            strip.size.width = 1
+        case .top:
+            strip.origin.y -= 1
+            strip.size.height = 1
+        case .bottom:
+            strip.origin.y = rect.maxY
+            strip.size.height = 1
+        }
+        return !screens.contains { !$0.rect.intersection(strip).isEmpty }
+    }
 }
 
 struct Displays {
     var local: CGSize
     var remote: CGSize
     var other: Layout?
+    var monitors: [Monitor] = []
+    var remoteMonitors: [Monitor] = []
+    var legacy = false
 
-    var remoteOverride: Bool { other?.position != nil }
     func position(_ layout: Layout) -> Position {
-        guard layout.position == nil, let override = other?.position else { return layout.effective }
-        let extent = override.side.stacked ? remote.width : remote.height
-        return Position(
-            side: override.side.opposite,
-            offset: override.offset.map { Offset(pixels: -Int($0.distance(extent))) })
+        let saved = layout.position
+        let mirrored = legacy ? other?.position : (layout.mirrored ? saved : nil)
+        guard let override = mirrored else {
+            if legacy && (layout.mirrored || saved?.monitors != nil) { return Position(side: layout.paired) }
+            return layout.effective
+        }
+        var result = Position(
+            side: override.side.opposite, monitors: override.monitors.map { Array($0.reversed()) })
+        let extent = lengths(result).1
+        result.proportional = override.proportional
+        result.offset = override.offset.map { Offset(pixels: -Int($0.distance(extent))) }
+        return result
     }
 
-    func lengths(_ side: Side) -> (CGFloat, CGFloat) {
-        side.stacked ? (local.width, remote.width) : (local.height, remote.height)
+    func anchors(_ position: Position) -> (CGRect, CGRect)? {
+        guard let ids = position.monitors else {
+            return (CGRect(origin: .zero, size: local), CGRect(origin: .zero, size: remote))
+        }
+        guard ids.count == 2, let a = monitors.first(where: { $0.id == ids[0] }),
+            let b = remoteMonitors.first(where: { $0.id == ids[1] }),
+            a.exposed(position.side, among: monitors), b.exposed(position.side.opposite, among: remoteMonitors)
+        else { return nil }
+        return (a.rect, b.rect)
+    }
+
+    func lengths(_ position: Position) -> (CGFloat, CGFloat) {
+        let (a, b) =
+            anchors(position) ?? (CGRect(origin: .zero, size: local), CGRect(origin: .zero, size: remote))
+        return position.side.stacked ? (a.width, b.width) : (a.height, b.height)
     }
 
     func overlaps(_ position: Position) -> Bool {
-        let (a, b) = lengths(position.side)
+        guard anchors(position) != nil else { return false }
+        if position.proportional { return true }
+        let (a, b) = lengths(position)
         let shift = position.offset?.distance(a) ?? 0
         return a > 0 && b > 0 && shift < a && shift > -b
     }
@@ -88,7 +164,8 @@ struct Reply: Decodable {
     var error, code: String?
     var layout, peer: Layout?
     var local, remote: Screen?
-    var waiting: Bool?
+    var monitors, remoteMonitors: [Monitor]?
+    var waiting, legacy: Bool?
 }
 
 struct Failure: LocalizedError {
@@ -186,9 +263,20 @@ final class Model: ObservableObject {
 
     init(hasAccess: @escaping () -> Bool = { InputAccess.check() }) {
         self.hasAccess = hasAccess
-        let bounds = NSScreen.screens.reduce(NSRect.null) { $0.union($1.frame) }
+        let screens = NSScreen.screens
+        let bounds = screens.reduce(NSRect.null) { $0.union($1.frame) }
         let size = bounds.isEmpty ? CGSize(width: 1440, height: 900) : bounds.size
-        displays = Displays(local: size, remote: size)
+        let monitors = screens.compactMap { screen -> Monitor? in
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? UInt32 else {
+                return nil
+            }
+            let r = screen.frame
+            return Monitor(
+                id: id,
+                bounds: Screen(
+                    x: r.minX - bounds.minX, y: bounds.maxY - r.maxY, width: r.width, height: r.height))
+        }
+        displays = Displays(local: size, remote: size, monitors: monitors)
     }
 
     var status: String {
@@ -200,8 +288,13 @@ final class Model: ObservableObject {
 
     var issue: String? {
         guard connected, let layout else { return nil }
-        if displays.remoteOverride && layout.position != nil {
+        if displays.legacy && displays.other?.position != nil && layout.position?.monitors == nil
+            && !layout.mirrored && layout.position != nil
+        {
             return "Both computers set a position. Reset one to its pairing."
+        }
+        if displays.anchors(displays.position(layout)) == nil {
+            return "A selected edge is unavailable. Choose displays in Arrange Displays."
         }
         if !displays.overlaps(displays.position(layout)) {
             return "The displays don’t overlap. Adjust their position."
@@ -232,7 +325,7 @@ final class Model: ObservableObject {
     }
 
     func arrange(_ position: Position?) {
-        guard position != layout?.position else { return }
+        guard let layout, layout.mirrored || position != layout.position else { return }
         resume = sharing
         submit(Request(command: .position, position: position))
     }
@@ -288,7 +381,11 @@ final class Model: ObservableObject {
                                 connected = false
                                 return
                             }
-                            displays = Displays(local: local.size, remote: remote.size, other: event.peer)
+                            displays = Displays(
+                                local: local.size, remote: remote.size, other: event.peer,
+                                monitors: Monitor.normalized(event.monitors ?? [], in: local),
+                                remoteMonitors: Monitor.normalized(event.remoteMonitors ?? [], in: remote),
+                                legacy: event.legacy == true)
                             busy = false
                             connected = true
                         }
@@ -296,6 +393,8 @@ final class Model: ObservableObject {
                     if pairing && !Task.isCancelled {
                         displays.other = nil
                         displays.remote = displays.local
+                        displays.remoteMonitors = []
+                        displays.legacy = false
                         paired = true
                         resume = false
                     }
