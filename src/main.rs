@@ -3,6 +3,7 @@ mod input;
 mod lock;
 mod pair;
 mod paths;
+mod position;
 mod session;
 mod tls;
 
@@ -21,7 +22,8 @@ mod scroll;
 
 use anyhow::{Context, Result};
 use discovery::Endpoint;
-use input::{Platform, Side};
+use input::Platform;
+use position::{Layout, Position};
 use session::End;
 use std::time::Duration;
 use tokio::{
@@ -31,12 +33,23 @@ use tokio::{
 
 const HELP: &str = "Share a keyboard, mouse and clipboard between two computers.
 
-  unified-input pair    Pair with one computer on this network
-  unified-input         Find the paired computer and start sharing";
+  unified-input pair                     Pair with one computer on this network
+  unified-input position                 Show the position saved here
+  unified-input position SIDE [OFFSET]   Place the other computer relative to this one
+  unified-input position reset           Remove the position saved here
+  unified-input                          Find the paired computer and start sharing
+
+Stop sharing and set the position on one computer. For example,
+  unified-input position left 50%   Place its top halfway down this desktop
+
+SIDE is left, right, top or bottom. Use signed logical pixels or a whole
+percentage of this edge. Positive offsets move the other desktop down
+(left/right) or right (top/bottom).
+Omit OFFSET to share the full edge. Use 0 to align the tops or left edges.";
 
 async fn run(
     endpoint: Endpoint,
-    side: Side,
+    layout: Layout,
     mut platform: impl Platform,
     mut events: session::Receiver,
     stop: impl Future<Output = ()>,
@@ -56,7 +69,7 @@ async fn run(
         match connection {
             Ok(socket) => {
                 tracing::info!("peer connected");
-                match session::run(&mut platform, &mut events, side, socket, &mut stop).await {
+                match session::run(&mut platform, &mut events, layout, socket, &mut stop).await {
                     Ok(End::Shutdown) => return Ok(()),
                     Ok(End::Disconnected) => {
                         tracing::info!("peer disconnected, waiting to reconnect")
@@ -81,15 +94,30 @@ async fn run(
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    let mut args = std::env::args_os().skip(1);
-    let pairing = match (args.next(), args.next()) {
-        (None, _) => false,
-        (Some(cmd), None) if cmd == "pair" => true,
-        (Some(cmd), None) if cmd == "--help" || cmd == "-h" => {
+    enum Command {
+        Share,
+        Pair,
+        Show,
+        Set(Option<Position>),
+    }
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let args: Vec<_> = args
+        .iter()
+        .map(|a| a.to_str().unwrap_or_default())
+        .collect();
+    let command = match args.as_slice() {
+        [] => Command::Share,
+        ["pair"] => Command::Pair,
+        ["position"] => Command::Show,
+        ["position", "reset"] => Command::Set(None),
+        ["--help" | "-h"] | ["position", "--help" | "-h"] => {
             println!("{HELP}");
             return Ok(());
         }
-        (Some(cmd), None) if cmd == "--version" || cmd == "-V" => {
+        ["position", side, offset @ ..] if offset.len() <= 1 => {
+            Command::Set(Some(Position::parse(side, offset.first().copied())?))
+        }
+        ["--version" | "-V"] => {
             println!("unified-input {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
@@ -100,9 +128,26 @@ async fn main() -> Result<()> {
         .init();
     let path = paths::identity()?;
     let peer_path = path.with_file_name("peer");
+    let load = || {
+        pair::Peer::load(&peer_path)
+            .context("cannot load peer, run `unified-input pair` on both computers first")
+    };
+    if let Command::Show = command {
+        println!("{}", load()?.layout);
+        return Ok(());
+    }
     let state = paths::state()?;
     let _lock = lock::InstanceLock::acquire(&state.join("unified-input.lock"))?;
-    let code = pairing.then(pair::prompt).transpose()?;
+    if let Command::Set(position) = command {
+        let mut peer = load()?;
+        peer.layout.position = position;
+        peer.save(&peer_path)?;
+        println!("{}", peer.layout);
+        return Ok(());
+    }
+    let code = matches!(command, Command::Pair)
+        .then(pair::prompt)
+        .transpose()?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
     let stop = async {
@@ -118,14 +163,13 @@ async fn main() -> Result<()> {
             result = pair::run(key.public_key(), &peer_path, code) => result,
         };
     }
-    let pair::Peer { key: peer, side } =
-        pair::Peer::load(&peer_path).context("run `unified-input pair` on both computers first")?;
+    let pair::Peer { key: peer, layout } = load()?;
     #[cfg(target_os = "macos")]
     let (platform, events) = macos::start()?;
     #[cfg(target_os = "linux")]
     let (platform, events, worker) = wayland::start(state, false);
     let endpoint = Endpoint::new(&key, peer).await?;
-    let session = run(endpoint, side, platform, events, stop);
+    let session = run(endpoint, layout, platform, events, stop);
     #[cfg(target_os = "linux")]
     let session = async {
         tokio::select! { result = worker => result, result = session => result }

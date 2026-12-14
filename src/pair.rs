@@ -2,6 +2,7 @@
 use crate::{
     discovery::{self, Advertisement},
     input::Side,
+    position::Layout,
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::Aead};
@@ -20,13 +21,13 @@ const EXPIRY: Duration = Duration::from_secs(120);
 #[derive(Debug, PartialEq)]
 pub struct Peer {
     pub key: PublicKey,
-    pub side: Side,
+    pub layout: Layout,
 }
 
 impl Peer {
     // One postcard enum byte followed by a compressed SEC1 public key.
     fn encode(&self) -> Result<Vec<u8>> {
-        let mut bytes = postcard::to_stdvec(&self.side)?;
+        let mut bytes = postcard::to_stdvec(&self.layout.paired)?;
         bytes.extend_from_slice(self.key.to_encoded_point(true).as_bytes());
         Ok(bytes)
     }
@@ -35,17 +36,34 @@ impl Peer {
         ensure!(bytes.len() == 34, "invalid peer record");
         let (side, key) = postcard::take_from_bytes(bytes)?;
         let key = PublicKey::from_sec1_bytes(key).map_err(|_| anyhow!("invalid peer key"))?;
-        Ok(Self { key, side })
+        Ok(Self {
+            key,
+            layout: Layout::paired(side),
+        })
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        Self::decode(&fs::read(path)?)
+        // Pairing still exchanges exactly 34 bytes. Only the local file can
+        // carry an optional position after the original record.
+        let bytes = fs::read(path)?;
+        let (record, extra) = bytes.split_at_checked(34).context("invalid peer record")?;
+        let mut peer = Self::decode(record)?;
+        if !extra.is_empty() {
+            let (position, tail) = postcard::take_from_bytes::<crate::position::Position>(extra)?;
+            ensure!(tail.is_empty(), "invalid saved position");
+            position.validate()?;
+            peer.layout.position = Some(position);
+        }
+        Ok(peer)
     }
 
-    fn save(&self, path: &Path) -> Result<()> {
+    pub fn save(&self, path: &Path) -> Result<()> {
         let mut file =
             tempfile::NamedTempFile::new_in(path.parent().context("missing peer directory")?)?;
         file.write_all(&self.encode()?)?;
+        if let Some(position) = self.layout.position {
+            file.write_all(&postcard::to_stdvec(&position)?)?;
+        }
         file.persist(path)?;
         Ok(())
     }
@@ -139,7 +157,11 @@ async fn exchange(
             .map_err(|_| anyhow!("incorrect code or damaged pairing message"))
     };
     if let Some(side) = side {
-        let record = Peer { key: local, side }.encode()?;
+        let record = Peer {
+            key: local,
+            layout: Layout::paired(side),
+        }
+        .encode()?;
         stream.write_all(&seal(OFFER, &record)?).await?;
     }
     let mut packet = [0; 34 + 16];
@@ -147,14 +169,14 @@ async fn exchange(
     let record = open(if side.is_some() { REPLY } else { OFFER }, &packet)?;
     let other = Peer::decode(&record)?;
     ensure!(other.key != local, "both computers have the same identity");
-    let edge = other.side.opposite();
+    let edge = other.layout.paired.opposite();
     if let Some(side) = side {
         ensure!(side == edge, "inconsistent screen positions");
         stream.write_all(&seal(ACK, &[])?).await?;
     } else {
         let record = Peer {
             key: local,
-            side: edge,
+            layout: Layout::paired(edge),
         }
         .encode()?;
         stream.write_all(&seal(REPLY, &record)?).await?;
@@ -164,7 +186,7 @@ async fn exchange(
     }
     Ok(Peer {
         key: other.key,
-        side: edge,
+        layout: Layout::paired(edge),
     })
 }
 
@@ -177,6 +199,25 @@ mod tests {
 
     fn key() -> PublicKey {
         SecretKey::random(&mut OsRng).public_key()
+    }
+
+    #[test]
+    fn position_changes_preserve_the_original_pair_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("abed");
+        let mut original = vec![0]; // Original Side::Left record
+        original.extend_from_slice(key().to_encoded_point(true).as_bytes());
+        fs::write(&path, &original).unwrap();
+        let mut peer = Peer::load(&path).unwrap();
+        assert_eq!(peer.layout, Layout::paired(Side::Left));
+        peer.layout.position =
+            Some(crate::position::Position::parse("bottom", Some("-25%")).unwrap());
+        peer.save(&path).unwrap();
+        assert_eq!(Peer::load(&path).unwrap(), peer);
+        assert!(fs::read(&path).unwrap().starts_with(&original));
+        peer.layout.position = None;
+        peer.save(&path).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
     }
 
     #[test]
@@ -220,14 +261,14 @@ mod tests {
             peer,
             Peer {
                 key: abed,
-                side: Side::Top
+                layout: Layout::paired(Side::Top)
             }
         );
         assert_eq!(
             Peer::load(&path).unwrap(),
             Peer {
                 key: troy,
-                side: Side::Bottom
+                layout: Layout::paired(Side::Bottom)
             }
         );
         let original = fs::read(&path).unwrap();

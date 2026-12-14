@@ -108,7 +108,7 @@ impl Pair {
     }
 }
 
-pub const PROTOCOL: &[u8] = b"unified-input/2";
+pub const PROTOCOL: &[u8] = b"unified-input/3";
 
 // Rustls requires the same proof-of-possession methods for both roles.
 macro_rules! signatures {

@@ -1,4 +1,7 @@
-use crate::input::*;
+use crate::{
+    input::*,
+    position::{Edge, Layout},
+};
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -16,7 +19,7 @@ const FRAME_LIMIT: usize = CLIPBOARD_LIMIT + 32;
 
 #[derive(Debug, Serialize, Deserialize)]
 enum Message {
-    Screen(ScreenGeometry, Side),
+    Screen(ScreenGeometry, Layout),
     Input(u64, Input),
     Clipboard(Clipboard),
     Heartbeat,
@@ -53,9 +56,10 @@ enum Focus {
 
 struct Session<'a, P: Platform> {
     platform: &'a mut P,
-    side: Side,
-    screen: Option<ScreenGeometry>,
-    announced: bool,
+    layout: Layout,
+    screen: Option<(ScreenGeometry, Layout)>,
+    announced: ScreenGeometry,
+    edges: Option<(Edge, Edge)>,
     focus: Focus,
     turn: u64,
 }
@@ -63,11 +67,23 @@ struct Session<'a, P: Platform> {
 impl<P: Platform> Drop for Session<'_, P> {
     fn drop(&mut self) {
         self.reset();
-        self.platform.set_side(None);
+        self.platform.set_edge(None);
     }
 }
 
-impl<P: Platform> Session<'_, P> {
+impl<'a, P: Platform> Session<'a, P> {
+    fn new(platform: &'a mut P, layout: Layout) -> Self {
+        Self {
+            announced: platform.geometry(),
+            platform,
+            layout,
+            screen: None,
+            edges: None,
+            focus: Focus::Local,
+            turn: 0,
+        }
+    }
+
     fn reset(&mut self) {
         match std::mem::take(&mut self.focus) {
             Focus::Sending { .. } => self
@@ -78,24 +94,47 @@ impl<P: Platform> Session<'_, P> {
         }
     }
 
+    fn refresh_edges(&mut self) {
+        let Some((remote, peer)) = self.screen else {
+            return;
+        };
+        self.edges = if self.announced.valid() {
+            match self.layout.edges(self.announced, peer, remote) {
+                Ok(edges) => Some(edges),
+                Err(e) => {
+                    tracing::warn!("pointer sharing disabled: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if self.edges.is_none() {
+            self.reset();
+        }
+        self.platform.set_edge(self.edges.map(|(local, _)| local));
+    }
+
     fn local(&mut self, event: Event) -> Option<Message> {
         match event {
             Event::Clipboard(data) if data.valid() => return Some(Message::Clipboard(data)),
             Event::ShapeChanged(g) => {
-                self.announced = g.valid();
-                return Some(Message::Screen(g, self.side));
+                self.announced = g;
+                self.refresh_edges();
+                return Some(Message::Screen(g, self.layout));
             }
             _ => {}
         }
-        let side = self.side;
-        let remote = self.screen?;
+        let (here, there) = self.edges?;
+        let side = here.side;
+        let (remote, _) = self.screen?;
         let local = self.platform.capture_geometry();
         let input = match (event, &mut self.focus) {
             (Event::Position((x, y)), Focus::Local | Focus::Receiving)
                 if local.valid()
-                    && self.announced
                     && self.platform.geometry().valid()
                     && side.distance(local, x.into(), y.into()) <= 0
+                    && here.contains(local, (x, y))
                     && self.platform.capture() =>
             {
                 self.reset();
@@ -103,7 +142,7 @@ impl<P: Platform> Session<'_, P> {
                 // different low bits, so simultaneous claims have a total order.
                 self.turn =
                     (self.turn | 1) + 1 + u64::from(matches!(side, Side::Right | Side::Bottom));
-                let cursor = side.entry(local, remote, (x, y), 0);
+                let cursor = side.entry(here.crop(local), there.crop(remote), (x, y), 0);
                 self.focus = Focus::Sending { cursor, buttons: 0 };
                 Input::Enter(cursor)
             }
@@ -114,8 +153,17 @@ impl<P: Platform> Session<'_, P> {
                 );
                 *cursor = remote.clamp(cursor.0.saturating_add(dx), cursor.1.saturating_add(dy));
                 let back = side.opposite();
-                if *buttons == 0 && local.valid() && back.distance(remote, x, y) < 0 {
-                    self.platform.release(back.entry(remote, local, *cursor, 1));
+                if *buttons == 0
+                    && local.valid()
+                    && back.distance(remote, x, y) < 0
+                    && there.contains(remote, *cursor)
+                {
+                    self.platform.release(back.entry(
+                        there.crop(remote),
+                        here.crop(local),
+                        *cursor,
+                        1,
+                    ));
                     self.focus = Focus::Local;
                     Input::Leave
                 } else {
@@ -145,21 +193,21 @@ impl<P: Platform> Session<'_, P> {
         match message {
             Message::Heartbeat => (),
             Message::Clipboard(data) if data.valid() => self.platform.set_clipboard(data),
-            Message::Screen(g, side) => {
-                ensure!(side == self.side.opposite(), "inconsistent screen layout");
+            Message::Screen(g, peer) => {
+                ensure!(
+                    peer.paired == self.layout.paired.opposite(),
+                    "inconsistent screen layout"
+                );
                 ensure!(g.valid(), "remote display unavailable");
-                self.screen = Some(g);
+                self.screen = Some((g, peer));
                 if let Focus::Sending { cursor, .. } = &mut self.focus {
                     *cursor = g.clamp(cursor.0, cursor.1);
                 }
-                self.platform.set_side(Some(self.side));
+                self.refresh_edges();
             }
             Message::Input(turn, _) if turn < self.turn => (),
             Message::Input(turn, input) => {
-                ensure!(
-                    self.screen.is_some() && self.announced,
-                    "input before layout"
-                );
+                ensure!(self.edges.is_some(), "input before layout");
                 if matches!(input, Input::Enter(_)) {
                     ensure!(
                         turn > self.turn && turn / 2 <= self.turn / 2 + 1,
@@ -200,7 +248,7 @@ pub enum End {
 pub async fn run(
     platform: &mut impl Platform,
     events: &mut Receiver,
-    side: Side,
+    layout: Layout,
     socket: impl AsyncRead + AsyncWrite + Unpin,
     stop: impl Future<Output = ()>,
 ) -> Result<End> {
@@ -214,7 +262,7 @@ pub async fn run(
     let mut writer = FramedWrite::new(writer, codec());
     let result = tokio::select! {
         _ = stop => Ok(End::Shutdown),
-        result = exchange(platform, events, side, reader, &mut writer) => result.map(|_| End::Disconnected),
+        result = exchange(platform, events, layout, reader, &mut writer) => result.map(|_| End::Disconnected),
     };
     if let Err(error) = result {
         use std::io::ErrorKind::*;
@@ -241,19 +289,11 @@ pub async fn run(
 async fn exchange(
     platform: &mut impl Platform,
     events: &mut Receiver,
-    side: Side,
+    layout: Layout,
     mut reader: FramedRead<impl AsyncRead + Unpin, LengthDelimitedCodec>,
     writer: &mut FramedWrite<impl AsyncWrite + Unpin, LengthDelimitedCodec>,
 ) -> Result<()> {
-    let g = platform.geometry();
-    let mut session = Session {
-        announced: g.valid(),
-        platform,
-        side,
-        screen: None,
-        focus: Focus::Local,
-        turn: 0,
-    };
+    let mut session = Session::new(platform, layout);
     // Keep reading while a large clipboard is in flight in either direction.
     // On overload end capture instead of silently dropping a key release.
     let (tx, mut rx) = mpsc::channel::<Message>(256);
@@ -265,8 +305,8 @@ async fn exchange(
         Ok(())
     };
     tokio::pin!(send);
-    if g.valid() {
-        tx.try_send(Message::Screen(g, side))?;
+    if session.announced.valid() {
+        tx.try_send(Message::Screen(session.announced, layout))?;
     }
     let mut ping = time::interval(HEARTBEAT);
     let mut expires = Instant::now() + TIMEOUT;

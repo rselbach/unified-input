@@ -150,7 +150,7 @@ pub trait Platform {
     fn capture_geometry(&self) -> ScreenGeometry {
         self.geometry()
     }
-    fn set_side(&mut self, side: Option<Side>);
+    fn set_edge(&mut self, edge: Option<crate::position::Edge>);
     fn capture(&mut self) -> bool;
     fn release(&mut self, point: Point);
     fn inject(&mut self, input: Input);

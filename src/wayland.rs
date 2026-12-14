@@ -5,7 +5,7 @@ mod eis;
 mod portal;
 mod scroll;
 
-use crate::input::*;
+use crate::{input::*, position::Edge};
 use std::{cell::Cell, path::PathBuf, rc::Rc};
 use tokio::sync::{
     mpsc::{self, UnboundedReceiver},
@@ -15,7 +15,7 @@ use tokio::sync::{
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 enum Capture {
-    Edges(Vec<Side>),
+    Edges(Vec<Edge>),
     Release(Point),
 }
 
@@ -48,7 +48,7 @@ impl Backend {
 
 struct Wayland {
     backend: Rc<Backend>,
-    side: Option<Side>,
+    edge: Option<Edge>,
     capture: mpsc::UnboundedSender<Capture>,
     input: mpsc::UnboundedSender<Input>,
     clipboard: watch::Sender<Option<Clipboard>>,
@@ -76,13 +76,15 @@ pub fn start(
     });
     let platform = Wayland {
         backend: backend.clone(),
-        side: None,
+        edge: None,
         capture,
         input,
         clipboard,
     };
     if choosing {
-        let _ = platform.capture.send(Capture::Edges(Side::ALL.to_vec()));
+        let _ = platform
+            .capture
+            .send(Capture::Edges(Side::ALL.map(Edge::full).to_vec()));
     }
     let worker = async move {
         portal::run(&backend, (!choosing).then_some(actions), commands)
@@ -99,11 +101,11 @@ impl Platform for Wayland {
     fn capture_geometry(&self) -> ScreenGeometry {
         self.backend.zones.get()
     }
-    fn set_side(&mut self, side: Option<Side>) {
-        self.side = side;
+    fn set_edge(&mut self, edge: Option<Edge>) {
+        self.edge = edge;
         let _ = self
             .capture
-            .send(Capture::Edges(side.into_iter().collect()));
+            .send(Capture::Edges(edge.into_iter().collect()));
     }
     fn capture(&mut self) -> bool {
         if self.backend.state.get() != State::Activated {
@@ -120,7 +122,7 @@ impl Platform for Wayland {
     fn inject(&mut self, mut input: Input) {
         // Keep emulated motion one pixel inside the capture barrier. Physical
         // motion can still cross it to take over from the other computer.
-        if let Some(side) = self.side
+        if let Some(edge) = self.edge
             && let Input::Enter(p) | Input::Move(p) = &mut input
         {
             let g = self.geometry();
@@ -128,8 +130,8 @@ impl Platform for Wayland {
                 return;
             }
             *p = g.clamp(p.0, p.1);
-            if side.distance(g, p.0.into(), p.1.into()) == 0 {
-                *p = side.opposite().entry(g, g, *p, 1);
+            if edge.contains(g, *p) && edge.side.distance(g, p.0.into(), p.1.into()) == 0 {
+                *p = edge.side.opposite().entry(g, g, *p, 1);
             }
         }
         let _ = self.input.send(input);

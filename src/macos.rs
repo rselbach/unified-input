@@ -91,8 +91,8 @@ impl Platform for Mac {
     fn geometry(&self) -> ScreenGeometry {
         self.displays.lock().unwrap().bounds
     }
-    fn set_side(&mut self, side: Option<Side>) {
-        *self.side.lock().unwrap() = side;
+    fn set_edge(&mut self, edge: Option<crate::position::Edge>) {
+        *self.side.lock().unwrap() = edge.map(|e| e.side);
     }
     fn capture(&mut self) -> bool {
         // A press delivered locally must also get its release locally.

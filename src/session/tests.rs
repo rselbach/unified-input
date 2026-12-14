@@ -44,8 +44,8 @@ impl Platform for Desktop {
     fn geometry(&self) -> ScreenGeometry {
         self.0
     }
-    fn set_side(&mut self, s: Option<Side>) {
-        self.record(Action::Side(s));
+    fn set_edge(&mut self, edge: Option<Edge>) {
+        self.record(Action::Side(edge.map(|e| e.side)));
     }
     fn capture(&mut self) -> bool {
         self.record(Action::Capture);
@@ -69,7 +69,13 @@ async fn paired_hosts_share_input_and_clipboard_then_recover_after_disconnect() 
     let server = Endpoint::new(&troy, abed.public_key()).await.unwrap();
     let (a, mut log_a) = Desktop::new(TROY);
     let (tx_a, rx_a) = mpsc::unbounded_channel();
-    let server = tokio::spawn(crate::run(server, Side::Right, a, rx_a, pending()));
+    let server = tokio::spawn(crate::run(
+        server,
+        Layout::paired(Side::Right),
+        a,
+        rx_a,
+        pending(),
+    ));
     time::timeout(Duration::from_secs(20), async {
         for graceful in [true, false] {
             let (b, mut log_b) = Desktop::new(ABED);
@@ -77,7 +83,7 @@ async fn paired_hosts_share_input_and_clipboard_then_recover_after_disconnect() 
             let (stop, stopped) = tokio::sync::oneshot::channel();
             let client = tokio::spawn(crate::run(
                 Endpoint::new(&abed, troy.public_key()).await.unwrap(),
-                Side::Left,
+                Layout::paired(Side::Left),
                 b,
                 rx_b,
                 async { stopped.await.unwrap() },
@@ -199,14 +205,8 @@ fn each_edge_maps_to_its_opposite_and_returns_inside() {
 #[test]
 fn reject_unsolicited_input_and_invalid_displays() {
     let (mut a, mut log) = Desktop::new(TROY);
-    let mut session = Session {
-        platform: &mut a,
-        side: Side::Top,
-        announced: false,
-        screen: None,
-        focus: Focus::Local,
-        turn: 0,
-    };
+    let mut session = Session::new(&mut a, Layout::paired(Side::Top));
+    session.announced = ScreenGeometry::default();
     assert!(session.receive(Message::Input(0, PRESS)).is_err());
     assert!(
         session
@@ -217,14 +217,18 @@ fn reject_unsolicited_input_and_invalid_displays() {
         session
             .receive(Message::Screen(
                 ScreenGeometry { width: 0, ..ABED },
-                Side::Bottom
+                Layout::paired(Side::Bottom)
             ))
             .is_err()
     );
-    assert!(session.receive(Message::Screen(ABED, Side::Top)).is_err());
+    assert!(
+        session
+            .receive(Message::Screen(ABED, Layout::paired(Side::Top)))
+            .is_err()
+    );
     assert!(log.try_recv().is_err());
     session
-        .receive(Message::Screen(ABED, Side::Bottom))
+        .receive(Message::Screen(ABED, Layout::paired(Side::Bottom)))
         .unwrap();
     // EIS has resumed, but its shape event is still queued behind the pointer.
     assert!(session.local(Event::Position((-1, 0))).is_none());
@@ -254,11 +258,18 @@ async fn shutdown_sends_tls_close_and_abrupt_eof_discards_partial_input() {
         let (mut desktop, mut log) = Desktop::new(TROY);
         let (_tx, mut events) = mpsc::unbounded_channel();
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let session = run(&mut desktop, &mut events, Side::Right, socket, async {
-            let _ = stopped.await;
-        });
+        let session = run(
+            &mut desktop,
+            &mut events,
+            Layout::paired(Side::Right),
+            socket,
+            async {
+                let _ = stopped.await;
+            },
+        );
         let activity = async {
-            let frame = postcard::to_stdvec(&Message::Screen(ABED, Side::Left)).unwrap();
+            let frame =
+                postcard::to_stdvec(&Message::Screen(ABED, Layout::paired(Side::Left))).unwrap();
             peer.write_u32(frame.len() as u32).await.unwrap();
             peer.write_all(&frame).await.unwrap();
             peer.flush().await.unwrap();
@@ -300,7 +311,13 @@ async fn shutdown_does_not_wait_forever_for_a_blocked_write() {
     let stop = async {
         peer.read_u8().await.unwrap();
     };
-    let session = run(&mut desktop, &mut events, Side::Right, socket, stop);
+    let session = run(
+        &mut desktop,
+        &mut events,
+        Layout::paired(Side::Right),
+        socket,
+        stop,
+    );
     assert_eq!(
         time::timeout(Duration::from_secs(1), session)
             .await
@@ -315,7 +332,7 @@ async fn stalled_peer_cannot_hold_capture() {
     let (mut a, mut log) = Desktop::new(TROY);
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (socket, mut peer) = tokio::io::duplex(1024);
-    let frame = postcard::to_stdvec(&Message::Screen(ABED, Side::Left)).unwrap();
+    let frame = postcard::to_stdvec(&Message::Screen(ABED, Layout::paired(Side::Left))).unwrap();
     peer.write_u32(frame.len() as u32).await.unwrap();
     peer.write_all(&frame).await.unwrap();
     let activity = async {
@@ -325,7 +342,13 @@ async fn stalled_peer_cannot_hold_capture() {
         assert_eq!(log.recv().await, Some(Action::Release(TROY.center())));
     };
     let (result, ()) = tokio::join!(
-        run(&mut a, &mut rx, Side::Right, socket, pending()),
+        run(
+            &mut a,
+            &mut rx,
+            Layout::paired(Side::Right),
+            socket,
+            pending()
+        ),
         activity
     );
     assert_eq!(result.unwrap(), End::TimedOut);
@@ -337,9 +360,15 @@ async fn reject_oversized_frames_before_reading_payload() {
     let (_tx, mut rx) = mpsc::unbounded_channel();
     let (socket, mut peer) = tokio::io::duplex(64);
     peer.write_u32(FRAME_LIMIT as u32 + 1).await.unwrap();
-    let result = run(&mut a, &mut rx, Side::Left, socket, pending())
-        .await
-        .unwrap_err();
+    let result = run(
+        &mut a,
+        &mut rx,
+        Layout::paired(Side::Left),
+        socket,
+        pending(),
+    )
+    .await
+    .unwrap_err();
     assert_eq!(
         result.downcast_ref::<std::io::Error>().unwrap().kind(),
         std::io::ErrorKind::InvalidData
@@ -350,22 +379,12 @@ async fn reject_oversized_frames_before_reading_payload() {
 fn simultaneous_crossings_converge_and_late_frames_are_ignored() {
     let (mut a, mut log_a) = Desktop::new(TROY);
     let (mut b, mut log_b) = Desktop::new(ABED);
-    let mut a = Session {
-        platform: &mut a,
-        side: Side::Right,
-        announced: true,
-        screen: Some(ABED),
-        focus: Focus::Local,
-        turn: 0,
-    };
-    let mut b = Session {
-        platform: &mut b,
-        side: Side::Left,
-        announced: true,
-        screen: Some(TROY),
-        focus: Focus::Local,
-        turn: 0,
-    };
+    let mut a = Session::new(&mut a, Layout::paired(Side::Right));
+    let mut b = Session::new(&mut b, Layout::paired(Side::Left));
+    a.receive(Message::Screen(ABED, b.layout)).unwrap();
+    b.receive(Message::Screen(TROY, a.layout)).unwrap();
+    assert_eq!(log_a.try_recv().unwrap(), Action::Side(Some(Side::Right)));
+    assert_eq!(log_b.try_recv().unwrap(), Action::Side(Some(Side::Left)));
     let east = a.local(Event::Position((-1, 0))).unwrap();
     let west = b.local(Event::Position((0, 0))).unwrap();
     let late = b.local(Event::Input(PRESS)).unwrap();
@@ -391,4 +410,91 @@ fn simultaneous_crossings_converge_and_late_frames_are_ignored() {
     a.receive(b.local(Event::CaptureLost).unwrap()).unwrap();
     assert_eq!(a.focus, Focus::Local);
     assert_eq!(b.focus, Focus::Local);
+}
+
+#[tokio::test]
+async fn one_host_positions_both_and_only_the_overlap_allows_crossing() {
+    let (mut a, mut log_a) = Desktop::new(ScreenGeometry { height: 80, ..TROY });
+    let (mut b, mut log_b) = Desktop::new(ABED);
+    let (tx_a, mut rx_a) = mpsc::unbounded_channel();
+    let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+    let (left, right) = tokio::io::duplex(1024);
+    let layout = Layout {
+        paired: Side::Top,
+        position: Some(crate::position::Position::parse("left", Some("50%")).unwrap()),
+    };
+    let activity = async {
+        assert_eq!(log_a.recv().await, Some(Action::Side(Some(Side::Right))));
+        assert_eq!(log_b.recv().await, Some(Action::Side(Some(Side::Left))));
+        // Abed's top half has no neighbor. The first shared row is y = 0.
+        tx_b.send(Event::Position((0, -1))).unwrap();
+        tx_b.send(Event::Position((0, 0))).unwrap();
+        assert_eq!(log_b.recv().await, Some(Action::Capture));
+        assert_eq!(
+            log_a.recv().await,
+            Some(Action::Inject(Input::Enter((-1, 0))))
+        );
+        // Troy extends below Abed. Moving right there stays on Troy.
+        tx_b.send(Event::Motion(1, 50)).unwrap();
+        assert_eq!(
+            log_a.recv().await,
+            Some(Action::Inject(Input::Move((-1, 50))))
+        );
+        tx_b.send(Event::Motion(1, -1)).unwrap();
+        assert_eq!(log_b.recv().await, Some(Action::Release((1, 49))));
+        assert_eq!(log_a.recv().await, Some(Action::Inject(Input::Leave)));
+
+        tx_a.send(Event::Position((-1, 50))).unwrap();
+        tx_a.send(Event::Position((-1, 22))).unwrap();
+        assert_eq!(log_a.recv().await, Some(Action::Capture));
+        assert_eq!(
+            log_b.recv().await,
+            Some(Action::Inject(Input::Enter((0, 22))))
+        );
+        tx_a.send(Event::Motion(-1, 0)).unwrap();
+        assert_eq!(log_a.recv().await, Some(Action::Release((-2, 22))));
+        assert_eq!(log_b.recv().await, Some(Action::Inject(Input::Leave)));
+    };
+    time::timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            result = run(&mut a, &mut rx_a, Layout::paired(Side::Bottom), left, pending()) => panic!("{result:?}"),
+            result = run(&mut b, &mut rx_b, layout, right, pending()) => panic!("{result:?}"),
+            _ = activity => (),
+        }
+    }).await.unwrap();
+}
+
+#[test]
+fn resizing_recalculates_offsets_and_releases_capture_if_overlap_disappears() {
+    let (mut a, mut log) = Desktop::new(TROY);
+    let mut session = Session::new(&mut a, Layout::paired(Side::Right));
+    let mut peer = Layout::paired(Side::Left);
+    peer.position = Some(crate::position::Position::parse("left", Some("-25%")).unwrap());
+    session.receive(Message::Screen(ABED, peer)).unwrap();
+    assert_eq!(log.try_recv().unwrap(), Action::Side(Some(Side::Right)));
+    assert!(session.local(Event::Position((-1, 24))).is_none());
+    assert!(matches!(
+        session.local(Event::Position((-1, 25))),
+        Some(Message::Input(_, Input::Enter((0, -50))))
+    ));
+    session
+        .receive(Message::Screen(
+            ScreenGeometry {
+                height: 200,
+                ..ABED
+            },
+            peer,
+        ))
+        .unwrap();
+    assert_eq!(log.try_recv().unwrap(), Action::Capture);
+    assert_eq!(log.try_recv().unwrap(), Action::Release(TROY.center()));
+    assert_eq!(log.try_recv().unwrap(), Action::Side(None));
+    assert!(session.local(Event::Position((-1, 49))).is_none());
+    session.platform.0.height = 51;
+    session.local(Event::ShapeChanged(session.platform.0));
+    assert!(session.local(Event::Position((-1, 49))).is_none());
+    assert!(matches!(
+        session.local(Event::Position((-1, 50))),
+        Some(Message::Input(_, Input::Enter((0, -50))))
+    ));
 }

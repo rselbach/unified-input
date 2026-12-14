@@ -21,6 +21,31 @@ Only share the code with the computer you trust. Each invitation accepts one
 connection. If pairing fails, start again on both computers. Pairing again
 replaces the saved peer and screen position.
 
+## Adjust the display position
+
+By default, the full edges line up proportionally. To put A to the left
+of B with A’s top halfway down B, stop sharing on **B** and run this there.
+
+```sh
+unified-input position left 50%
+```
+
+Start sharing again. Both computers use the saved position. The pointer
+crosses only where the desktops overlap and keeps its height across the
+boundary. Each computer’s displays count as one desktop.
+
+- For `left` or `right`, positive offsets move the other desktop down.
+  For `top` or `bottom`, positive offsets move it right.
+- Use logical pixels (e.g. `position top -120` moves the upper desktop
+  120 pixels left) or a whole percentage of this desktop’s edge from
+  `-99%` to `99%`. Percentages adjust when the desktop changes size.
+- `position left 0` aligns the tops. `position left` uses the full edges.
+
+Run `unified-input position` to see what’s saved locally. Set the position
+on only one computer and keep some overlap, or pointer sharing pauses.
+Run `unified-input position reset` on the computer you adjusted to restore
+the original pairing without entering another code.
+
 ## Start sharing
 
 Run `unified-input` on both computers. They find each other automatically

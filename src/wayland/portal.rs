@@ -3,7 +3,7 @@ use super::barriers::{
     map_activation_position,
 };
 use super::{
-    Backend, Capture, Event, Input, Result, Side, State, UnboundedReceiver, clipboard, eis,
+    Backend, Capture, Edge, Event, Input, Result, State, UnboundedReceiver, clipboard, eis,
 };
 use ashpd::desktop::{
     PersistMode, Session,
@@ -122,7 +122,7 @@ async fn configure(
     backend: &Backend,
     portal: &InputCapture,
     session: &Session<InputCapture>,
-    sides: &[Side],
+    edges: &[Edge],
 ) -> Result<Vec<BarrierSpec>> {
     let reply = portal
         .zones(session, Default::default())
@@ -140,7 +140,7 @@ async fn configure(
         .collect();
     let bounds = compute_zones_bounds(&zones).ok_or("invalid portal zone bounds")?;
     backend.zones.set(bounds);
-    let mut specs = build_barriers(&zones, sides);
+    let mut specs = build_barriers(&zones, edges);
     let fences: Vec<_> = specs
         .iter()
         .filter_map(|b| {
@@ -178,7 +178,7 @@ async fn barriers(
     let deactivated = portal.receive_deactivated().await?;
     let disabled = portal.receive_disabled().await?;
     tokio::pin!(changed, activated, deactivated, disabled);
-    let mut sides = Vec::new();
+    let mut edges = Vec::new();
     let mut specs = Vec::new();
     let mut active = None;
     let mut enabled = false;
@@ -188,8 +188,8 @@ async fn barriers(
     loop {
         tokio::select! {
             Some(command) = commands.recv() => match command {
-                Capture::Edges(new) if sides != new => {
-                    sides = new;
+                Capture::Edges(new) if edges != new => {
+                    edges = new;
                     pending = true;
                 }
                 Capture::Edges(_) => (),
@@ -253,7 +253,7 @@ async fn barriers(
                 enabled = false;
                 retry = Some(Instant::now() + Duration::from_secs(1));
             } else {
-                specs = configure(backend, portal, session, &sides).await?;
+                specs = configure(backend, portal, session, &edges).await?;
                 enabled = !specs.is_empty();
                 pending = false;
             }
