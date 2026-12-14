@@ -17,12 +17,25 @@ import_certificate() {
   security set-keychain-settings -lut 3600 "${KEYCHAIN}"
   security unlock-keychain -p "${password}" "${KEYCHAIN}"
   printf '%s' "${MACOS_CERTIFICATE_P12_BASE64}" | base64 -D >"${WORK}/cert.p12"
+  if [[ ! -s "${WORK}/cert.p12" ]]; then
+    echo "The signing certificate could not be decoded." >&2
+    exit 1
+  fi
   security import "${WORK}/cert.p12" -k "${KEYCHAIN}" -f pkcs12 \
     -P "${MACOS_CERTIFICATE_PASSWORD}" -T /usr/bin/codesign
   rm -f "${WORK}/cert.p12"
   unset MACOS_CERTIFICATE_P12_BASE64 MACOS_CERTIFICATE_PASSWORD
   security set-key-partition-list -S apple-tool:,apple:,codesign: \
     -s -k "${password}" "${KEYCHAIN}" >/dev/null
+  security list-keychains -d user -s "${KEYCHAIN}" login.keychain-db
+
+  # Require one valid Developer ID Application key for the notarization team.
+  SIGNER=$(security find-identity -v -p codesigning "${KEYCHAIN}" \
+    | awk '/"Developer ID Application:/ && index($0, "(" ENVIRON["APPLE_TEAM_ID"] ")") {print $2}')
+  if [[ ! "${SIGNER}" =~ ^[[:xdigit:]]{40}$ ]]; then
+    echo "Expected one valid Developer ID Application identity for the team." >&2
+    exit 1
+  fi
 }
 
 notarize() {
@@ -49,7 +62,7 @@ main() {
   cd "$(dirname "$0")/.."
   local app="target/release/Unified Input.app" name version archive binary
   for name in APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID \
-    APPLE_SIGNING_IDENTITY MACOS_CERTIFICATE_P12_BASE64 \
+    MACOS_CERTIFICATE_P12_BASE64 \
     MACOS_CERTIFICATE_PASSWORD; do
     if [[ -z "${!name:-}" ]]; then
       echo "Missing release environment secret: ${name}" >&2
@@ -71,7 +84,7 @@ main() {
   trap cleanup EXIT
   import_certificate
   for binary in "${app}/Contents/MacOS/unified-input" "${app}"; do
-    codesign --force --keychain "${KEYCHAIN}" --sign "${APPLE_SIGNING_IDENTITY}" \
+    codesign --force --keychain "${KEYCHAIN}" --sign "${SIGNER}" \
       --options runtime --timestamp "${binary}"
   done
   codesign --verify --deep --strict "${app}"

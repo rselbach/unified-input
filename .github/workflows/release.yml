@@ -26,7 +26,10 @@ jobs:
 
       - name: Check architecture and release version
         run: |
-          [[ "$(uname -m)" == arm64 ]]
+          if [[ "$(uname -m)" != arm64 ]]; then
+            echo "Expected an Apple Silicon runner" >&2
+            exit 1
+          fi
           version=$(cargo pkgid --locked)
           version="${version##*[#@]}"
           if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -51,7 +54,6 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
         run: ./macOS/notarize.sh
@@ -83,7 +85,10 @@ jobs:
           archive="UnifiedInput-${GITHUB_REF_NAME#v}-macos-arm64.zip"
           sha256sum --check "${archive}.sha256"
           commit=$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${GITHUB_REF_NAME}" --jq .sha)
-          [[ "${commit}" == "${GITHUB_SHA}" ]]
+          if [[ "${commit}" != "${GITHUB_SHA}" ]]; then
+            echo "The release tag moved after checkout" >&2
+            exit 1
+          fi
           gh release create "${GITHUB_REF_NAME}" "${archive}" "${archive}.sha256" \
             --repo "${GITHUB_REPOSITORY}" --verify-tag --generate-notes \
             --title "Unified Input ${GITHUB_REF_NAME}"
