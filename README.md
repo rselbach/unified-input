@@ -40,8 +40,12 @@ edges proportionally. Turn it off to cross only where they overlap. **Done**
 briefly reconnects sharing and syncs the arrangement. **Reset to Pairing**
 restores the original sides and full desktop edges on both computers.
 
-Update both computers for display selection and two-way editing. With an
-older peer, sharing uses the previous whole-desktop layout protocol.
+On macOS the pointer hides on the computer you leave. Move its mouse or
+trackpad to bring it back. Update both Macs so switching physical mice also
+hides the old pointer. Background hiding uses an undocumented WindowServer
+property. If unavailable, input still works but both cursors may remain visible.
+
+Older versions without display selection still share whole desktop edges.
 
 Run `./macOS/test.sh` to test the app against two temporary identities
 on loopback with simulated desktops.

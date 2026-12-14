@@ -70,7 +70,9 @@ async fn run(
         match connection {
             Ok(socket) => {
                 tracing::info!("peer connected");
-                settings.legacy = socket.get_ref().1.alpn_protocol() == Some(tls::LEGACY);
+                let protocol = socket.get_ref().1.alpn_protocol();
+                settings.legacy = protocol == Some(tls::LEGACY);
+                settings.cursor_hints = protocol == Some(tls::PROTOCOL);
                 match session::run(&mut platform, &mut events, &mut settings, socket, &mut stop)
                     .await
                 {

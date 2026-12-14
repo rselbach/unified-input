@@ -28,16 +28,18 @@ type SharedSide = Arc<Mutex<Option<Side>>>;
 struct Capture {
     tx: Events,
     remote: Control,
+    wake: Control,
     side: SharedSide,
     scaling: f64,
     flags: u64,
 }
 
 impl Capture {
-    fn new(tx: Events, remote: Control, side: SharedSide) -> Self {
+    fn new(tx: Events, remote: Control, side: SharedSide, wake: Control) -> Self {
         Self {
             tx,
             remote,
+            wake,
             side,
             scaling: system::scroll_scaling(),
             flags: super::current_flags(),
@@ -72,6 +74,14 @@ impl Capture {
             modifier(57, false);
         }
     }
+
+    // Wake once per handoff. Never wait on WindowServer in the tap callback.
+    fn local_pointer(&self) {
+        if self.wake.load(Ordering::Acquire) && self.wake.swap(false, Ordering::AcqRel) {
+            self.emit(Event::LocalPointer);
+        }
+    }
+
     fn motion(&mut self, remote: bool, event: &CGEvent) {
         let delta = |field| {
             CGEvent::integer_value_field(Some(event), field).clamp(i16::MIN.into(), i16::MAX.into())
@@ -88,6 +98,9 @@ impl Capture {
             return;
         }
 
+        if dx != 0 || dy != 0 {
+            self.local_pointer();
+        }
         self.flags = CGEvent::flags(Some(event)).0;
         // The session checks the position against the current display bounds.
         // Use the paired side for direction, even when two edges meet.
@@ -119,6 +132,15 @@ impl Capture {
             | Type::RightMouseDragged
             | Type::OtherMouseDragged => self.motion(remote, event),
             _ if !remote => {
+                if matches!(
+                    kind,
+                    Type::LeftMouseDown
+                        | Type::RightMouseDown
+                        | Type::OtherMouseDown
+                        | Type::ScrollWheel
+                ) {
+                    self.local_pointer();
+                }
                 self.flags = CGEvent::flags(Some(event)).0;
                 return false;
             }
@@ -214,20 +236,27 @@ unsafe extern "C-unwind" fn callback(
 }
 
 pub struct Tap {
+    wake: Control,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 impl Tap {
+    pub fn watch_pointer(&self, idle: bool) {
+        self.wake.store(idle, Ordering::Release);
+    }
+
     pub fn start(tx: Events, control: Control, side: SharedSide) -> Result<Self> {
         let (ready, rx) = mpsc::sync_channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let done = stop.clone();
+        let wake = Control::default();
+        let watch = wake.clone();
         let worker = thread::Builder::new()
             .name("macos-event-tap".into())
             .spawn(move || {
                 let ctx = Context {
                     port: OnceCell::new(),
-                    capture: RefCell::new(Capture::new(tx, control, side)),
+                    capture: RefCell::new(Capture::new(tx, control, side, watch)),
                 };
                 let Some(run_loop) = CFRunLoop::current() else {
                     return;
@@ -268,6 +297,7 @@ impl Tap {
                 port.invalidate();
             })?;
         let tap = Self {
+            wake,
             stop,
             worker: Some(worker),
         };
@@ -294,10 +324,59 @@ mod tests {
     // Construct events in memory only. Never register a tap or post to HID.
     fn capture() -> (Capture, UnboundedReceiver<Event>) {
         let (tx, rx) = unbounded_channel();
-        let mut capture = Capture::new(tx, Control::default(), SharedSide::default());
+        let mut capture = Capture::new(
+            tx,
+            Control::default(),
+            SharedSide::default(),
+            Control::default(),
+        );
         capture.flags = 0;
         capture.scaling = 0.5;
         (capture, rx)
+    }
+
+    #[test]
+    fn only_real_pointer_activity_wakes_an_idle_cursor_once() {
+        let (mut tap, mut rx) = capture();
+        let e = CGEvent::new_mouse_event(
+            None,
+            Type::MouseMoved,
+            CGPoint::new(30., 40.),
+            CGMouseButton::Left,
+        )
+        .unwrap();
+        tap.wake.store(true, Ordering::Release);
+        CGEvent::set_integer_value_field(Some(&e), Field::MouseEventDeltaX, 0);
+        CGEvent::set_integer_value_field(Some(&e), Field::MouseEventDeltaY, 0);
+        assert!(!tap.handle(Type::MouseMoved, &e));
+        CGEvent::set_integer_value_field(Some(&e), Field::MouseEventDeltaX, 1);
+        CGEvent::set_integer_value_field(
+            Some(&e),
+            Field::EventSourceUserData,
+            crate::macos::INJECTED,
+        );
+        assert!(!tap.handle(Type::MouseMoved, &e));
+        assert!(rx.try_recv().is_err());
+        for kind in [Type::MouseMoved, Type::LeftMouseDown, Type::ScrollWheel] {
+            let e = if kind == Type::ScrollWheel {
+                CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Line, 1, 1, 0, 0).unwrap()
+            } else {
+                let event = CGEvent::new_mouse_event(
+                    None,
+                    kind,
+                    CGPoint::new(31., 40.),
+                    CGMouseButton::Left,
+                )
+                .unwrap();
+                CGEvent::set_integer_value_field(Some(&event), Field::MouseEventDeltaX, 1);
+                event
+            };
+            assert!(!tap.handle(kind, &e));
+            assert!(!tap.handle(kind, &e));
+            assert_eq!(rx.try_recv(), Ok(Event::LocalPointer));
+            assert!(rx.try_recv().is_err());
+            tap.wake.store(true, Ordering::Release);
+        }
     }
 
     #[test]

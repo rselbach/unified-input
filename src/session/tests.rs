@@ -30,22 +30,36 @@ enum Action {
     Clipboard(Clipboard),
 }
 
-struct Desktop(ScreenGeometry, mpsc::UnboundedSender<Action>);
+struct Desktop {
+    geometry: ScreenGeometry,
+    actions: mpsc::UnboundedSender<Action>,
+    cursor_idle: bool,
+}
 impl Desktop {
-    fn new(g: ScreenGeometry) -> (Self, mpsc::UnboundedReceiver<Action>) {
-        let (tx, rx) = mpsc::unbounded_channel();
-        (Self(g, tx), rx)
+    fn new(geometry: ScreenGeometry) -> (Self, mpsc::UnboundedReceiver<Action>) {
+        let (actions, rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                geometry,
+                actions,
+                cursor_idle: false,
+            },
+            rx,
+        )
     }
     fn record(&self, a: Action) {
-        let _ = self.1.send(a);
+        let _ = self.actions.send(a);
     }
 }
 impl Platform for Desktop {
     fn geometry(&self) -> ScreenGeometry {
-        self.0
+        self.geometry
     }
     fn set_edge(&mut self, edge: Option<Edge>) {
         self.record(Action::Side(edge.map(|e| e.side)));
+    }
+    fn set_cursor_idle(&mut self, idle: bool) {
+        self.cursor_idle = idle;
     }
     fn capture(&mut self) -> bool {
         self.record(Action::Capture);
@@ -482,8 +496,8 @@ fn resizing_recalculates_offsets_and_releases_capture_if_overlap_disappears() {
     assert_eq!(log.try_recv().unwrap(), Action::Release(TROY.center()));
     assert_eq!(log.try_recv().unwrap(), Action::Side(None));
     assert!(session.local(Event::Position((-1, 49))).is_none());
-    session.platform.0.height = 51;
-    session.local(Event::ShapeChanged(session.platform.0));
+    session.platform.geometry.height = 51;
+    session.local(Event::ShapeChanged(session.platform.geometry));
     assert!(session.local(Event::Position((-1, 49))).is_none());
     assert!(matches!(
         session.local(Event::Position((-1, 50))),
@@ -610,4 +624,62 @@ fn legacy_screen_frames_keep_the_original_wire_format() {
     };
     assert_eq!(decoded.position, layout.position);
     assert_eq!(decoded.revision, 0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn cursor_follows_handoffs_and_local_mouse_wake_without_stealing_focus() {
+    let (mut troy, _) = Desktop::new(TROY);
+    let (mut abed, _) = Desktop::new(ABED);
+    let mut a = Session::new(&mut troy, Layout::paired(Side::Right));
+    let mut b = Session::new(&mut abed, Layout::paired(Side::Left));
+    a.legacy = false;
+    b.legacy = false;
+    a.cursor_hints = true;
+    b.cursor_hints = true;
+    a.receive(b.announcement()).unwrap();
+    b.receive(a.announcement()).unwrap();
+    b.receive(a.local(Event::Position((-1, 5))).unwrap())
+        .unwrap();
+    assert!(!b.platform.cursor_idle);
+    b.receive(a.local(Event::Motion(-1, 0)).unwrap()).unwrap();
+    assert!(b.platform.cursor_idle);
+    let wake = b.local(Event::LocalPointer).unwrap();
+    assert!(!b.platform.cursor_idle);
+    a.receive(wake).unwrap();
+    assert!(a.platform.cursor_idle);
+    assert_eq!(a.focus, Focus::Local);
+    assert_eq!(b.focus, Focus::Local);
+    let late = a.local(Event::LocalPointer).unwrap();
+    b.receive(a.local(Event::Position((-1, 10))).unwrap())
+        .unwrap();
+    b.receive(late).unwrap();
+    assert_eq!(b.focus, Focus::Receiving);
+    assert!(!b.platform.cursor_idle);
+    b.receive(a.local(Event::Motion(-1, 0)).unwrap()).unwrap();
+    assert!(b.platform.cursor_idle);
+    drop(b);
+    assert!(!abed.cursor_idle);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn older_peer_wakes_locally_without_a_new_wire_message() {
+    let (mut desktop, _) = Desktop::new(TROY);
+    let mut session = Session::new(&mut desktop, Layout::paired(Side::Right));
+    session
+        .receive(Message::Screen(ABED, Layout::paired(Side::Left)))
+        .unwrap();
+    session
+        .receive(Message::Input(2, Input::Enter((-1, 4))))
+        .unwrap();
+    session.receive(Message::Input(2, Input::Leave)).unwrap();
+    assert!(session.platform.cursor_idle);
+    assert!(session.local(Event::LocalPointer).is_none());
+    assert!(!session.platform.cursor_idle);
+    session
+        .receive(Message::Input(4, Input::Enter((-1, 6))))
+        .unwrap();
+    session.reset();
+    assert!(!session.platform.cursor_idle);
 }

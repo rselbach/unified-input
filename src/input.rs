@@ -179,6 +179,8 @@ pub enum Input {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
+    #[cfg(target_os = "macos")]
+    LocalPointer,
     CaptureLost,
     Position(Point),
     Motion(i16, i16),
@@ -205,6 +207,7 @@ pub trait Platform {
         self.geometry()
     }
     fn set_edge(&mut self, edge: Option<crate::position::Edge>);
+    fn set_cursor_idle(&mut self, _idle: bool) {}
     fn capture(&mut self) -> bool;
     fn release(&mut self, point: Point);
     fn inject(&mut self, input: Input);

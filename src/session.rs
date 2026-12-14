@@ -24,6 +24,9 @@ enum Message {
     Clipboard(Clipboard),
     Heartbeat,
     Desktop(ScreenGeometry, Layout, Vec<Monitor>),
+    // The idle computer's own mouse woke up after a handoff. This does
+    // not transfer input focus or expose individual local mouse events.
+    LocalPointer(u64),
 }
 
 // Keep the v3 frame unchanged during a rolling upgrade.
@@ -52,6 +55,7 @@ mod legacy {
 pub struct Settings {
     layout: Layout,
     pub legacy: bool,
+    pub cursor_hints: bool,
     file: Option<std::path::PathBuf>,
 }
 
@@ -61,6 +65,7 @@ impl Settings {
             layout,
             file: Some(file),
             legacy: false,
+            cursor_hints: false,
         }
     }
 
@@ -87,6 +92,7 @@ impl From<Layout> for Settings {
         Self {
             layout,
             legacy: false,
+            cursor_hints: false,
             file: None,
         }
     }
@@ -139,6 +145,7 @@ struct Session<'a, P: Platform> {
     monitors: Vec<Monitor>,
     remote_monitors: Vec<Monitor>,
     legacy: bool,
+    cursor_hints: bool,
     edges: Option<(Edge, Edge)>,
     focus: Focus,
     turn: u64,
@@ -147,6 +154,7 @@ struct Session<'a, P: Platform> {
 impl<P: Platform> Drop for Session<'_, P> {
     fn drop(&mut self) {
         self.reset();
+        self.platform.set_cursor_idle(false);
         self.platform.set_edge(None);
     }
 }
@@ -158,6 +166,7 @@ impl<'a, P: Platform> Session<'a, P> {
             monitors: platform.monitors(),
             remote_monitors: Vec::new(),
             legacy: true,
+            cursor_hints: false,
             platform,
             layout,
             screen: None,
@@ -216,6 +225,7 @@ impl<'a, P: Platform> Session<'a, P> {
         };
         if self.edges.is_none() {
             self.reset();
+            self.platform.set_cursor_idle(false);
         }
         self.platform.set_edge(self.edges.map(|(local, _)| local));
         self.platform.connection(Some(Connection {
@@ -230,6 +240,16 @@ impl<'a, P: Platform> Session<'a, P> {
 
     fn local(&mut self, event: Event) -> Option<Message> {
         match event {
+            #[cfg(target_os = "macos")]
+            Event::LocalPointer if self.focus == Focus::Local => {
+                self.platform.set_cursor_idle(false);
+                return (self.cursor_hints && self.edges.is_some() && self.turn != 0)
+                    .then_some(Message::LocalPointer(self.turn));
+            }
+            Event::CaptureLost if self.focus == Focus::Local => {
+                self.platform.set_cursor_idle(false);
+                return None;
+            }
             Event::Clipboard(data) if data.valid() => return Some(Message::Clipboard(data)),
             Event::ShapeChanged(g) => {
                 self.announced = g;
@@ -317,6 +337,15 @@ impl<'a, P: Platform> Session<'a, P> {
     fn receive(&mut self, message: Message) -> Result<()> {
         match message {
             Message::Heartbeat => (),
+            Message::LocalPointer(turn) if self.cursor_hints => {
+                if turn == self.turn
+                    && turn != 0
+                    && self.focus == Focus::Local
+                    && self.edges.is_some()
+                {
+                    self.platform.set_cursor_idle(true);
+                }
+            }
             Message::Clipboard(data) if data.valid() => self.platform.set_clipboard(data),
             Message::Desktop(g, peer, monitors) => {
                 ensure!(
@@ -377,7 +406,17 @@ impl<'a, P: Platform> Session<'a, P> {
                     } => bail!("invalid input"),
                     _ => (),
                 }
+                // Only a handoff from the peer parks this cursor. Session reset
+                // also injects Leave to release keys, including during shutdown.
+                let idle = match input {
+                    Input::Enter(_) => Some(false),
+                    Input::Leave => Some(true),
+                    _ => None,
+                };
                 self.platform.inject(input);
+                if let Some(idle) = idle {
+                    self.platform.set_cursor_idle(idle);
+                }
             }
             _ => bail!("invalid message for this peer"),
         }
@@ -442,6 +481,7 @@ async fn exchange(
 ) -> Result<()> {
     let mut session = Session::new(platform, settings.layout);
     session.legacy = settings.legacy;
+    session.cursor_hints = settings.cursor_hints;
     // Keep reading while a large clipboard is in flight in either direction.
     // On overload end capture instead of silently dropping a key release.
     let (tx, mut rx) = mpsc::channel::<Message>(256);

@@ -1,5 +1,6 @@
 pub mod app;
 mod clipboard;
+mod cursor;
 mod inject;
 mod keys;
 mod scroll;
@@ -48,7 +49,8 @@ type Report = fn(ScreenGeometry, Option<crate::session::Connection<'_>>);
 
 struct Mac {
     report: Option<Report>,
-    _tap: tap::Tap,
+    tap: tap::Tap,
+    cursor: cursor::Cursor,
     _watch: system::DisplayWatch,
     displays: system::SharedDisplays,
     remote: Arc<AtomicBool>,
@@ -73,7 +75,8 @@ pub fn start(report: Option<Report>) -> Result<(impl Platform, crate::session::R
     Ok((
         Mac {
             report,
-            _tap: tap,
+            tap,
+            cursor: cursor::Cursor::new(),
             _watch: watch,
             displays,
             remote,
@@ -107,6 +110,10 @@ impl Platform for Mac {
     fn set_edge(&mut self, edge: Option<crate::position::Edge>) {
         *self.side.lock().unwrap() = edge.map(|e| e.side);
     }
+    fn set_cursor_idle(&mut self, idle: bool) {
+        self.tap.watch_pointer(idle);
+        self.cursor.set_hidden(idle);
+    }
     fn capture(&mut self) -> bool {
         // A press delivered locally must also get its release locally.
         let state = CGEventSourceStateID::CombinedSessionState;
@@ -115,13 +122,11 @@ impl Platform for Mac {
         {
             return false;
         }
-        if CGDisplayHideCursor(CGMainDisplayID()) != CGError::Success {
-            return false;
-        }
         if CGAssociateMouseAndMouseCursorPosition(false) != CGError::Success {
-            CGDisplayShowCursor(CGMainDisplayID());
             return false;
         }
+        self.tap.watch_pointer(false);
+        self.cursor.set_hidden(true);
         // Quartz supplies relative deltas while disconnected. Warping to the
         // center here can add the entire jump to the first return movement.
         self.remote.store(true, Ordering::Release);
@@ -131,7 +136,7 @@ impl Platform for Mac {
         if self.remote.load(Ordering::Acquire) {
             self.warp(point);
             CGAssociateMouseAndMouseCursorPosition(true);
-            CGDisplayShowCursor(CGMainDisplayID());
+            self.cursor.set_hidden(false);
             self.remote.store(false, Ordering::Release);
         }
     }
