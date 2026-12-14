@@ -95,11 +95,30 @@ pub async fn run(key: PublicKey, path: &Path, code: String) -> Result<()> {
     } else {
         None
     };
+    pair(key, path, side, code, |side, code| {
+        eprintln!("Other computer on the {side:?}. Enter {code} there within two minutes.");
+    })
+    .await?;
+    eprintln!("Paired. Run unified-input on both computers.");
+    Ok(())
+}
+
+pub async fn pair(
+    key: PublicKey,
+    path: &Path,
+    side: Option<Side>,
+    code: String,
+    show: impl FnOnce(Side, &str),
+) -> Result<()> {
+    ensure!(
+        side.is_some() || code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()),
+        "expected six digits"
+    );
     let connect = async {
         let (tcp, code) = if let Some(side) = side {
             let service = Advertisement::publish(INVITE).await?;
             let code = format!("{:06}", OsRng.gen_range(0..1_000_000));
-            eprintln!("Other computer on the {side:?}. Enter {code} there within two minutes.");
+            show(side, &code);
             (service.accept().await?, code)
         } else {
             // Stop browsing before using the code. A second attempt needs a new invitation.
@@ -114,9 +133,7 @@ pub async fn run(key: PublicKey, path: &Path, code: String) -> Result<()> {
         .await
         .context("pairing expired")?
         .context("pairing failed, start again with a new code")?;
-    peer.save(path)?;
-    eprintln!("Paired. Run unified-input on both computers.");
-    Ok(())
+    peer.save(path)
 }
 
 async fn exchange(

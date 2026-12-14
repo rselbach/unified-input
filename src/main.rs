@@ -57,6 +57,7 @@ async fn run(
     tokio::pin!(stop);
     loop {
         // Discard input while disconnected, but surface platform failures immediately.
+        platform.connection(None);
         let connect = endpoint.connect();
         tokio::pin!(connect);
         let connection = loop {
@@ -105,6 +106,10 @@ async fn main() -> Result<()> {
         .iter()
         .map(|a| a.to_str().unwrap_or_default())
         .collect();
+    #[cfg(target_os = "macos")]
+    if args.as_slice() == ["--app"] {
+        return macos::app::main().await;
+    }
     let command = match args.as_slice() {
         [] => Command::Share,
         ["pair"] => Command::Pair,
@@ -165,7 +170,7 @@ async fn main() -> Result<()> {
     }
     let pair::Peer { key: peer, layout } = load()?;
     #[cfg(target_os = "macos")]
-    let (platform, events) = macos::start()?;
+    let (platform, events) = macos::start(None)?;
     #[cfg(target_os = "linux")]
     let (platform, events, worker) = wayland::start(state, false);
     let endpoint = Endpoint::new(&key, peer).await?;

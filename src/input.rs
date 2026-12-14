@@ -145,6 +145,7 @@ pub enum Event {
 pub type Events = tokio::sync::mpsc::UnboundedSender<Event>;
 
 pub trait Platform {
+    fn connection(&mut self, _remote: Option<(ScreenGeometry, crate::position::Layout)>) {}
     fn geometry(&self) -> ScreenGeometry;
     // Portal capture zones and EIS absolute coordinates may differ.
     fn capture_geometry(&self) -> ScreenGeometry {

@@ -1,3 +1,4 @@
+pub mod app;
 mod clipboard;
 mod inject;
 mod keys;
@@ -43,7 +44,10 @@ fn current_flags() -> u64 {
     CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState).0
 }
 
+type Report = fn(ScreenGeometry, Option<(ScreenGeometry, crate::position::Layout)>);
+
 struct Mac {
+    report: Option<Report>,
     _tap: tap::Tap,
     _watch: system::DisplayWatch,
     displays: system::SharedDisplays,
@@ -54,7 +58,7 @@ struct Mac {
     clipboard: clipboard::Pasteboard,
 }
 
-pub fn start() -> Result<(impl Platform, crate::session::Receiver)> {
+pub fn start(report: Option<Report>) -> Result<(impl Platform, crate::session::Receiver)> {
     ensure!(
         system::trusted(true),
         "grant unified-input Accessibility permission and restart"
@@ -68,6 +72,7 @@ pub fn start() -> Result<(impl Platform, crate::session::Receiver)> {
     let clipboard = clipboard::Pasteboard::start(tx)?;
     Ok((
         Mac {
+            report,
             _tap: tap,
             _watch: watch,
             displays,
@@ -88,6 +93,11 @@ impl Mac {
     }
 }
 impl Platform for Mac {
+    fn connection(&mut self, remote: Option<(ScreenGeometry, crate::position::Layout)>) {
+        if let Some(report) = self.report {
+            report(self.geometry(), remote);
+        }
+    }
     fn geometry(&self) -> ScreenGeometry {
         self.displays.lock().unwrap().bounds
     }

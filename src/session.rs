@@ -113,6 +113,7 @@ impl<'a, P: Platform> Session<'a, P> {
             self.reset();
         }
         self.platform.set_edge(self.edges.map(|(local, _)| local));
+        self.platform.connection(self.screen);
     }
 
     fn local(&mut self, event: Event) -> Option<Message> {
