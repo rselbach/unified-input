@@ -35,6 +35,21 @@ override. Set the position on only one computer.
 Run `./macOS/test.sh` to test the app against two temporary identities
 on loopback with simulated desktops.
 
+## Release for Apple Silicon
+
+Run **Release** manually on `main` to test the full build and notarization
+without publishing. The workflow signs the helper and app with Developer ID,
+staples Apple's ticket to the app, and checks a fresh extraction with
+Gatekeeper. Download the verified ZIP and SHA-256 checksum from the run.
+
+To publish, update the package version in `Cargo.toml` and `Cargo.lock`,
+push the tested commit, then push a matching `vX.Y.Z` tag. Only a tag push
+creates a GitHub Release.
+
+Keep the Apple credentials in the GitHub Actions `release` environment.
+Restrict deployments to the `main` branch and `v*` tags. The signing step in
+[the workflow](.github/workflows/release.yml) lists the required secrets.
+
 ## Pair from the command line
 
 Install the same version on both computers with `cargo install --locked --path .`.
