@@ -57,15 +57,6 @@ struct MenuPanel: View {
                     horizontal: false, vertical: true
                 )
                 .padding(8)
-                if message.contains("Accessibility") {
-                    Button("Open Accessibility Settings…") {
-                        NSWorkspace.shared.open(
-                            URL(
-                                string:
-                                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-                            )!)
-                    }.buttonStyle(.link)
-                }
             }
             HStack {
                 Button(action: pair) {

@@ -55,7 +55,9 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let controller = NSHostingController(rootView: menu)
         popover.contentViewController = controller
         popover.contentSize = controller.view.fittingSize
+        model.showAccessSetup = { [weak self] in self?.setup() }
         model.refresh()
+        model.checkAccess()
     }
 
     @objc private func openMenu() {
@@ -76,7 +78,21 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func pair() {
+        guard model.checkAccess() else { return }
         present(Pairing(model: model, close: { [weak self] in self?.window?.close() }))
+    }
+
+    private func setup() {
+        window?.close()
+        present(
+            AccessSetup(
+                model: model,
+                close: { [weak self] in self?.window?.close() },
+                proceed: { [weak self] in
+                    guard let self else { return }
+                    window?.close()
+                    if model.layout == nil { pair() } else { openMenu() }
+                }))
     }
 
     private func present<V: View>(_ view: V) {

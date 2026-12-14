@@ -7,8 +7,11 @@ struct Checks {
         geometry()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
-        let troy = Model()
-        let abed = Model()
+        var allowed = false
+        var prompts = 0
+        let troy = Model { allowed }
+        troy.showAccessSetup = { prompts += 1 }
+        let abed = Model { true }
         func configure(_ name: String) {
             let folder = dir.appendingPathComponent(name)
             setenv("XDG_CONFIG_HOME", folder.path, 1)
@@ -28,6 +31,12 @@ struct Checks {
         troy.refresh()
         try await until { !troy.busy }
         precondition(troy.layout == nil && troy.error == nil)
+        precondition(!troy.checkAccess() && prompts == 1)
+        troy.pair(Request(command: .invite, side: .left))
+        troy.pair(Request(command: .join, code: "123456"))
+        precondition(prompts == 3 && !troy.pairing && !troy.busy)
+        allowed = true
+        precondition(troy.checkAccess() && prompts == 3)
         troy.pair(Request(command: .invite, side: .left))
         try await until { troy.invitation != nil }
         troy.closePairing()
@@ -44,15 +53,20 @@ struct Checks {
         try await until { abed.sharing && !abed.busy }
         configure("troy")
         troy.closePairing()
+        allowed = false
+        troy.toggle()
+        precondition(prompts == 4 && !troy.sharing && !troy.busy)
+        allowed = true
         troy.toggle()
         try await until { troy.connected && abed.connected }
         let position = Position(side: .top, offset: Offset(percent: -20))
         troy.arrange(position)
         try await until { troy.connected && abed.displays.other?.position == position }
         precondition(troy.layout?.position == position)
+        allowed = false
         troy.toggle()
         try await until { !troy.busy && !abed.connected }
-        precondition(!troy.sharing && abed.sharing)
+        precondition(prompts == 4 && !troy.sharing && abed.sharing)
         abed.toggle()
         try await until { !abed.busy }
         for setting: Position? in [
@@ -65,7 +79,7 @@ struct Checks {
             try await until { !troy.busy }
             precondition(troy.layout == Layout(paired: .right, position: setting) && !troy.sharing)
         }
-        print("Pairing, sharing, reconnect, position and reset passed.")
+        print("Permission checks, pairing, sharing, reconnect, position and reset passed.")
     }
 
     static func geometry() {

@@ -60,8 +60,8 @@ struct Mac {
 
 pub fn start(report: Option<Report>) -> Result<(impl Platform, crate::session::Receiver)> {
     ensure!(
-        system::trusted(true),
-        "grant unified-input Accessibility permission and restart"
+        system::trusted(report.is_none()),
+        "Allow input control in System Settings → Privacy & Security, then try again."
     );
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let displays = Arc::new(Mutex::new(system::Displays::query()));

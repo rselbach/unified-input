@@ -15,16 +15,20 @@ open "target/release/Unified Input.app"
 ```
 
 The app bundles its own copy of the sharing command. Stop any running CLI
-instance first. If you already paired these computers, just turn on **Input
-Sharing**. Otherwise choose **Pair Computer…** on the Mac and start pairing
+instance first. If Unified Input needs permission to control this Mac, choose
+**Open System Settings…** and follow the steps in the setup window. On macOS
+27.3, look for **System & App Protection Override** in **Privacy & Security**.
+Return to Unified Input after granting access to continue without relaunching.
+
+If you already paired these computers, just turn on **Input Sharing**.
+Otherwise choose **Pair Computer…** on the Mac and start pairing
 on the other computer. Choose **Show Code**, select the edge facing the
 other computer and enter the code there, or choose **Enter Code** on this Mac.
 
-Enable sharing on both computers. Allow local network and Accessibility
-access when prompted, then turn sharing on again. Switching it off stops
-the local helper and leaves the menu available. Each launch starts with
-sharing off. The local build is ad hoc signed, so macOS may ask you to
-grant access again after rebuilding.
+Allow local network access when prompted. Enable sharing on both computers.
+Switching it off stops the local helper and leaves the menu available.
+Each launch starts with sharing off. The local build is ad hoc signed, so
+macOS may ask you to grant access again after rebuilding.
 
 In **Arrange Displays…**, drag the paired computer to match your desk.
 The blue line shows where the pointer crosses. Use the arrow keys for
@@ -97,7 +101,8 @@ Run `unified-input` on both computers. They find each other automatically
 through `_unified-input._tcp.local.` and reconnect after a disconnect.
 Stop with Ctrl-C.
 
-- **macOS** — Grant Accessibility access when prompted and restart the command.
+- **macOS** — If access is missing, allow your terminal app to control this Mac
+  in **Privacy & Security**, then run the command again.
 - **Wayland** — Approve the desktop portal prompts. Each Wayland host uses both Input Capture
   and Remote Desktop with EIS and absolute pointer regions. The Clipboard
   portal runs on the Remote Desktop session. A warning indicates when clipboard access is unavailable.

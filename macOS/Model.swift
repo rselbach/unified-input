@@ -169,6 +169,8 @@ final class Helper {
 
 @MainActor
 final class Model: ObservableObject {
+    let hasAccess: () -> Bool
+    var showAccessSetup: () -> Void = {}
     @Published var layout: Layout?
     @Published var sharing = false
     @Published var connected = false
@@ -182,7 +184,8 @@ final class Model: ObservableObject {
     private var operation: Task<Void, Never>?
     private var resume = false
 
-    init() {
+    init(hasAccess: @escaping () -> Bool = { InputAccess.check() }) {
+        self.hasAccess = hasAccess
         let bounds = NSScreen.screens.reduce(NSRect.null) { $0.union($1.frame) }
         let size = bounds.isEmpty ? CGSize(width: 1440, height: 900) : bounds.size
         displays = Displays(local: size, remote: size)
@@ -206,13 +209,26 @@ final class Model: ObservableObject {
         return nil
     }
 
+    @discardableResult
+    func checkAccess() -> Bool {
+        guard hasAccess() else {
+            showAccessSetup()
+            return false
+        }
+        return true
+    }
+
     func refresh() {
         guard !sharing, !busy, !pairing else { return }
         submit(Request(command: .status))
     }
 
     func toggle() {
-        if sharing { submit(nil) } else if layout != nil { submit(Request(command: .share)) }
+        if sharing {
+            submit(nil)
+        } else if layout != nil, checkAccess() {
+            submit(Request(command: .share))
+        }
     }
 
     func arrange(_ position: Position?) {
@@ -222,6 +238,7 @@ final class Model: ObservableObject {
     }
 
     func pair(_ request: Request) {
+        guard checkAccess() else { return }
         resume = sharing
         pairing = true
         submit(request)
