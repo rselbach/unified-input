@@ -14,9 +14,42 @@ unsafe extern "C" {
     static kAXTrustedCheckOptionPrompt: &'static CFString;
 }
 
+fn all_applications_options(prompt: bool) -> Option<CFRetained<CFDictionary<CFString, CFType>>> {
+    // The 27.3 constants are exported CFStringRefs. Resolve them at runtime so
+    // the helper also links with older SDKs. The dictionary retains both.
+    unsafe {
+        let handle = libc::dlopen(
+            c"/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+                .as_ptr(),
+            libc::RTLD_LAZY,
+        );
+        if handle.is_null() {
+            return None;
+        }
+        let key = libc::dlsym(
+            handle,
+            c"kAXTrustedCheckOptionTargetBundleIdentifier".as_ptr(),
+        );
+        let value = libc::dlsym(handle, c"kAXTrustedCheckTargetAllApplications".as_ptr());
+        let options = (!key.is_null() && !value.is_null()).then(|| {
+            CFDictionary::<CFString, CFType>::from_slices(
+                &[*key.cast::<&CFString>(), kAXTrustedCheckOptionPrompt],
+                &[*value.cast::<&CFString>(), CFBoolean::new(prompt)],
+            )
+        });
+        libc::dlclose(handle);
+        options
+    }
+}
+
 pub fn trusted(prompt: bool) -> bool {
     // SAFETY: The options dictionary retains both system constants through the call.
     unsafe {
+        if objc2::available!(macos = 27.3) {
+            // Per-app trust cannot drive a global HID tap, including on re-enable.
+            return all_applications_options(prompt)
+                .is_some_and(|options| AXIsProcessTrustedWithOptions(options.as_opaque()) != 0);
+        }
         if !prompt {
             return AXIsProcessTrusted() != 0;
         }
@@ -183,6 +216,15 @@ fn refresh(displays: &SharedDisplays, events: Option<&Events>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_all_applications_target() {
+        if objc2::available!(macos = 27.3) {
+            let options = all_applications_options(false).unwrap();
+            assert_eq!(options.len(), 2);
+        }
+    }
+
     #[test]
     fn display_union_and_gaps() {
         let d = Displays::from_monitors(vec![

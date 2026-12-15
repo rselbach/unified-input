@@ -1,16 +1,18 @@
 import AppKit
+import SwiftUI
 
 @main @MainActor
 struct Checks {
     static func main() async throws {
         _ = NSApplication.shared
+        guideChecks()
         geometry()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         var allowed = false
-        var prompts = 0
+        var prompts: [Bool] = []
         let troy = Model { allowed }
-        troy.showAccessSetup = { prompts += 1 }
+        troy.showAccessSetup = { prompts.append($0) }
         let abed = Model { true }
         func configure(_ name: String) {
             let folder = dir.appendingPathComponent(name)
@@ -31,12 +33,12 @@ struct Checks {
         troy.refresh()
         try await until { !troy.busy }
         precondition(troy.layout == nil && troy.error == nil)
-        precondition(!troy.checkAccess() && prompts == 1)
+        precondition(!troy.checkAccess() && prompts == [false])
         troy.pair(Request(command: .invite, side: .left))
         troy.pair(Request(command: .join, code: "123456"))
-        precondition(prompts == 3 && !troy.pairing && !troy.busy)
+        precondition(prompts == [false, false, false] && !troy.pairing && !troy.busy)
         allowed = true
-        precondition(troy.checkAccess() && prompts == 3)
+        precondition(troy.checkAccess() && prompts.count == 3)
         troy.pair(Request(command: .invite, side: .left))
         try await until { troy.invitation != nil }
         troy.closePairing()
@@ -55,9 +57,19 @@ struct Checks {
         troy.closePairing()
         allowed = false
         troy.toggle()
-        precondition(prompts == 4 && !troy.sharing && !troy.busy)
+        precondition(prompts.count == 4 && prompts.last == true && !troy.sharing && !troy.busy)
         allowed = true
-        troy.toggle()
+        if #available(macOS 27.3, *) {
+            // Returning before the guide's next poll must still start the requested sharing.
+            let setup = AccessSetup(
+                model: troy, guide: SystemSettingsGuide(), startSharing: true, close: {}, proceed: {})
+            let host = NSHostingView(rootView: setup)
+            host.layoutSubtreeIfNeeded()
+            NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
+            precondition(troy.sharing)
+        } else {
+            troy.toggle()
+        }
         try await until { troy.connected && abed.connected }
         let position = Position(side: .top, offset: Offset(percent: -20))
         troy.arrange(position)
@@ -81,7 +93,7 @@ struct Checks {
         allowed = false
         troy.toggle()
         try await until { !troy.busy && !abed.connected }
-        precondition(prompts == 4 && !troy.sharing && abed.sharing)
+        precondition(prompts.count == 4 && !troy.sharing && abed.sharing)
         abed.toggle()
         try await until { !abed.busy }
         configure("abed")

@@ -16,9 +16,10 @@ open "target/release/Unified Input.app"
 
 The app bundles its own copy of the sharing command. Stop any running CLI
 instance first. If Unified Input needs permission to control this Mac, choose
-**Open System Settings…** and follow the steps in the setup window. On macOS
-27.3, look for **System & App Protection Override** in **Privacy & Security**.
-Return to Unified Input after granting access to continue without relaunching.
+**Open System Settings…**. On macOS 27.3 and later, follow the guide beside
+**System & App Protection Override**. Choose **Override System Protections**
+because **Choose Apps** limits input control to individual apps. Unified Input
+returns automatically when you grant access.
 
 If you already paired these computers, just turn on **Input Sharing**.
 Otherwise choose **Pair Computer…** on the Mac and start pairing

@@ -247,7 +247,7 @@ final class Helper {
 @MainActor
 final class Model: ObservableObject {
     let hasAccess: () -> Bool
-    var showAccessSetup: () -> Void = {}
+    var showAccessSetup: (_ startSharing: Bool) -> Void = { _ in }
     @Published var layout: Layout?
     @Published var sharing = false
     @Published var connected = false
@@ -261,7 +261,7 @@ final class Model: ObservableObject {
     private var operation: Task<Void, Never>?
     private var resume = false
 
-    init(hasAccess: @escaping () -> Bool = { InputAccess.check() }) {
+    init(hasAccess: @escaping () -> Bool = { InputAccess.isAccessibilityTrustedForAllApps() }) {
         self.hasAccess = hasAccess
         let screens = NSScreen.screens
         let bounds = screens.reduce(NSRect.null) { $0.union($1.frame) }
@@ -303,9 +303,9 @@ final class Model: ObservableObject {
     }
 
     @discardableResult
-    func checkAccess() -> Bool {
+    func checkAccess(startSharing: Bool = false) -> Bool {
         guard hasAccess() else {
-            showAccessSetup()
+            showAccessSetup(startSharing)
             return false
         }
         return true
@@ -319,7 +319,7 @@ final class Model: ObservableObject {
     func toggle() {
         if sharing {
             submit(nil)
-        } else if layout != nil, checkAccess() {
+        } else if layout != nil, checkAccess(startSharing: true) {
             submit(Request(command: .share))
         }
     }

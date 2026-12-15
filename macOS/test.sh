@@ -10,5 +10,6 @@ cargo rustc --locked --target-dir "${TEMP}" --bin unified-input -- \
   --cfg test -A unused -A dead-code
 xcrun swiftc -swift-version 6 -target "$(uname -m)-apple-macosx14.0" \
   macOS/{Model,AccessSetup,Arrangement,Artwork,Menu}.swift \
-  macOS/Tests/Checks.swift -o "${TEMP}/debug/checks"
+  macOS/{StepGuidePanel,SystemSettingsGuide}.swift \
+  macOS/Tests/*.swift -o "${TEMP}/debug/checks"
 "${TEMP}/debug/checks"

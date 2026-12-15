@@ -9,6 +9,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let popover = NSPopover()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var window: NSWindow?
+    private let guide = SystemSettingsGuide()
     private var observation: AnyCancellable?
 
     static func main() {
@@ -55,12 +56,13 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let controller = NSHostingController(rootView: menu)
         popover.contentViewController = controller
         popover.contentSize = controller.view.fittingSize
-        model.showAccessSetup = { [weak self] in self?.setup() }
+        model.showAccessSetup = { [weak self] in self?.setup(startSharing: $0) }
         model.refresh()
         model.checkAccess()
     }
 
     @objc private func openMenu() {
+        if guide.restore() { return }
         if let window {
             NSApp.activate(ignoringOtherApps: true)
             window.makeKeyAndOrderFront(nil)
@@ -82,17 +84,24 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         present(Pairing(model: model, close: { [weak self] in self?.window?.close() }))
     }
 
-    private func setup() {
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        !guide.restore()
+    }
+
+    private func setup(startSharing: Bool) {
         window?.close()
         present(
             AccessSetup(
                 model: model,
+                guide: guide,
+                startSharing: startSharing,
                 close: { [weak self] in self?.window?.close() },
                 proceed: { [weak self] in
                     guard let self else { return }
                     window?.close()
                     if model.layout == nil { pair() } else { openMenu() }
                 }))
+        guide.parent = window
     }
 
     private func present<V: View>(_ view: V) {
