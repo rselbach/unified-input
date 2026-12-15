@@ -6,6 +6,7 @@ mod paths;
 mod position;
 mod session;
 mod tls;
+mod update;
 
 #[cfg(target_os = "macos")]
 mod macos;
@@ -114,6 +115,12 @@ async fn main() -> Result<()> {
     #[cfg(target_os = "macos")]
     if args.as_slice() == ["--app"] {
         return macos::app::main().await;
+    }
+    if args.as_slice() == ["--updater"] {
+        return update::protocol::main().await;
+    }
+    if let Some((&"update-tool", rest)) = args.split_first() {
+        return update::tool::main(rest).await;
     }
     let command = match args.as_slice() {
         [] => Command::Share,
