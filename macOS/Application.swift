@@ -4,8 +4,13 @@ import SwiftUI
 
 @main
 @MainActor
-final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
     private let model = Model()
+    private lazy var updater = UpdateModel(
+        prepareRestart: { [weak self] in
+            await self?.model.stopForUpdate()
+        }
+    )
     private let popover = NSPopover()
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var window: NSWindow?
@@ -37,13 +42,24 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         button.target = self
         button.action = #selector(openMenu)
         button.setAccessibilityLabel("Unified Input")
-        observation = model.$sharing.sink { sharing in
-            button.image = Self.statusIcon(sharing: sharing)
-            button.toolTip = sharing ? "Unified Input — Sharing on" : "Unified Input — Sharing off"
-        }
+        observation = Publishers.CombineLatest(model.$sharing, updater.$needsAttention)
+            .sink { [weak self] sharing, needsAttention in
+                guard let self else { return }
+                button.image = Self.statusIcon(sharing: sharing, badge: needsAttention)
+                let sharingText = sharing ? "Sharing on" : "Sharing off"
+                if let updateText = updater.attentionLabel {
+                    button.toolTip = "Unified Input — \(sharingText) (\(updateText))"
+                    button.setAccessibilityLabel("Unified Input, \(updateText)")
+                } else {
+                    button.toolTip = "Unified Input — \(sharingText)"
+                    button.setAccessibilityLabel("Unified Input")
+                }
+            }
         popover.behavior = .transient
+        popover.delegate = self
         let menu = MenuPanel(
             model: model,
+            updater: updater,
             arrange: { [weak self] in self?.arrange() },
             pair: { [weak self] in self?.pair() },
             quit: { NSApp.terminate(nil) }
@@ -59,6 +75,7 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         model.showAccessSetup = { [weak self] in self?.setup(startSharing: $0) }
         model.refresh()
         model.checkAccess()
+        updater.start()
     }
 
     @objc private func openMenu() {
@@ -132,11 +149,16 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window = nil
     }
 
+    func popoverDidClose(_ notification: Notification) {
+        updater.clearManualFeedback()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        updater.shutdown()
         model.shutdown()
     }
 
-    private static func statusIcon(sharing: Bool) -> NSImage {
+    private static func statusIcon(sharing: Bool, badge: Bool = false) -> NSImage {
         let icon = NSImage(size: NSSize(width: 21, height: 18), flipped: true) { _ in
             NSColor.black.set()
             for x in [1, 12] {
@@ -162,6 +184,15 @@ final class Application: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSGraphicsContext.current?.compositingOperation = .sourceOver
             mark.lineWidth = 1.5
             if sharing { mark.fill() } else { mark.stroke() }
+            if badge {
+                let dotRect = NSRect(x: 17.0, y: 0.75, width: 3.5, height: 3.5)
+                let cutout = NSBezierPath(ovalIn: dotRect.insetBy(dx: -1.1, dy: -1.1))
+                NSGraphicsContext.current?.compositingOperation = .clear
+                cutout.fill()
+                NSGraphicsContext.current?.compositingOperation = .sourceOver
+                NSColor.black.set()
+                NSBezierPath(ovalIn: dotRect).fill()
+            }
             return true
         }
         icon.isTemplate = true

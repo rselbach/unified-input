@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MenuPanel: View {
     @ObservedObject var model: Model
+    @ObservedObject var updater: UpdateModel
     let arrange: () -> Void
     let pair: () -> Void
     let quit: () -> Void
@@ -58,6 +59,11 @@ struct MenuPanel: View {
                 )
                 .padding(8)
             }
+            if updater.showsCard {
+                UpdateCard(model: model, updater: updater)
+                    .padding(.horizontal, 3)
+                    .padding(.top, 8)
+            }
             HStack {
                 Button(action: pair) {
                     Label(
@@ -73,8 +79,238 @@ struct MenuPanel: View {
                 }
                 .keyboardShortcut("q")
             }.buttonStyle(MenuButtonStyle()).padding(.top, 6)
+            Divider().padding(.horizontal, 8).padding(.top, 5).padding(.bottom, 6)
+            UpdateFooter(updater: updater)
+                .padding(.horizontal, 8)
+                .padding(.bottom, 2)
         }.padding(.horizontal, 9).padding(.top, 14).padding(.bottom, 7)
             .frame(width: 328).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+private struct UpdateCard: View {
+    @ObservedObject var model: Model
+    @ObservedObject var updater: UpdateModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let errorMessage = updater.errorMessage {
+                Text(errorMessage)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !updater.isDisabled && updater.control.enabled {
+                    actionRow(primaryTitle: "Try Again", prominent: false, disabled: false) {
+                        updater.performControlAction()
+                    }
+                }
+            } else {
+                statusContent
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    @ViewBuilder private var statusContent: some View {
+        switch updater.status {
+        case .downloading(let version, let percent):
+            let clamped = min(max(percent, 0), 100)
+            HStack {
+                Text("Downloading \(version)…")
+                    .font(.system(size: 12, weight: .medium))
+                Spacer()
+                Text("\(clamped)%")
+                    .font(.system(size: 11).monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+            ProgressView(value: Double(clamped), total: 100)
+                .progressViewStyle(.linear)
+                .controlSize(.small)
+
+        case .ready(let version):
+            Text("Unified Input \(version) is ready")
+                .font(.system(size: 12, weight: .semibold))
+            if let note = readyCaption {
+                Text(note.text)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(note.tone == .warning ? Color.orange : Color.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            actionRow(
+                primaryTitle: "Restart to Update",
+                prominent: true,
+                disabled: model.pairing || updater.restarting || !updater.control.enabled
+            ) {
+                updater.restartToUpdate()
+            }
+
+        case .installing:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Restarting to update…")
+                    .font(.system(size: 12, weight: .medium))
+            }
+
+        case .available(let version):
+            let text = updater.caption?.text ?? "Unified Input \(version) is available."
+            let tone = updater.caption?.tone ?? .secondary
+            Text(text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(tone == .warning ? Color.orange : Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            actionRow(
+                primaryTitle: "Download \(version)…",
+                prominent: true,
+                disabled: !updater.control.enabled
+            ) {
+                updater.downloadUpdate()
+            }
+
+        case .checking:
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text(updater.caption?.text ?? "Checking for updates…")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+
+        case .upToDate:
+            HStack(spacing: 8) {
+                Text(updater.caption?.text ?? "Unified Input is up to date.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 4)
+                if updater.notesURL != nil {
+                    releaseNotesButton
+                }
+            }
+
+        case .failed(let failure):
+            let text = updater.caption?.text ?? failure.fallbackMessage
+            let tone = updater.caption?.tone ?? failure.defaultTone
+            Text(text)
+                .font(.system(size: 11.5))
+                .foregroundStyle(tone == .warning ? Color.orange : Color.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if updater.control.enabled || updater.notesURL != nil {
+                HStack(spacing: 8) {
+                    if updater.control.enabled {
+                        let title = failureActionTitle(for: updater.control)
+                        let disabled =
+                            updater.control.action == .restart && (model.pairing || updater.restarting)
+                        Button(title) {
+                            updater.performControlAction()
+                        }
+                        .controlSize(.small)
+                        .disabled(disabled)
+                    }
+                    Spacer(minLength: 4)
+                    if updater.notesURL != nil {
+                        releaseNotesButton
+                    }
+                }
+            }
+
+        case .disabled, .idle:
+            EmptyView()
+        }
+    }
+
+    private var readyCaption: UpdateCaption? {
+        if model.pairing {
+            return UpdateCaption(text: "Finish pairing before restarting to update.", tone: .secondary)
+        }
+        if model.sharing {
+            return UpdateCaption(text: "Sharing will stop briefly while Unified Input restarts.", tone: .secondary)
+        }
+        return updater.caption
+    }
+
+    private func failureActionTitle(for control: UpdateControl) -> String {
+        switch control.action {
+        case .check: "Try Again"
+        case .restart: "Restart to Update"
+        case .download: control.title
+        }
+    }
+
+    @ViewBuilder
+    private func actionRow(
+        primaryTitle: String,
+        prominent: Bool,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            if prominent {
+                Button(primaryTitle, action: action)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(disabled)
+            } else {
+                Button(primaryTitle, action: action)
+                    .controlSize(.small)
+                    .disabled(disabled)
+            }
+            Spacer(minLength: 4)
+            if updater.notesURL != nil {
+                releaseNotesButton
+            }
+        }
+    }
+
+    private var releaseNotesButton: some View {
+        Button("Release Notes…") {
+            updater.openReleaseNotes()
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 11.5))
+        .foregroundStyle(Color.accentColor)
+    }
+}
+
+private struct UpdateFooter: View {
+    @ObservedObject var updater: UpdateModel
+    @State private var hoveringCheck = false
+
+    private var canCheck: Bool {
+        !updater.isDisabled && updater.control.action == .check && updater.control.enabled && !updater.restarting
+    }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text("v\(updater.currentVersion)")
+                .foregroundStyle(.secondary)
+            if !updater.isDisabled {
+                Text("·").foregroundStyle(.tertiary)
+                Button("Check for Updates") {
+                    updater.checkForUpdates()
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(hoveringCheck && canCheck ? Color.primary : Color.secondary)
+                .opacity(canCheck ? 1 : 0.45)
+                .disabled(!canCheck)
+                .onHover { hoveringCheck = $0 }
+            }
+            Spacer(minLength: 6)
+            if !updater.isDisabled {
+                Toggle(
+                    "Auto-check",
+                    isOn: Binding(
+                        get: { updater.automatic },
+                        set: { updater.setAutomatic($0) }
+                    )
+                )
+                .toggleStyle(.checkbox)
+                .controlSize(.small)
+                .foregroundStyle(.secondary)
+                .disabled(updater.restarting)
+            }
+        }
+        .font(.system(size: 11))
     }
 }
 

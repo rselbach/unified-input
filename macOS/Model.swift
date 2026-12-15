@@ -181,6 +181,32 @@ final class Helper {
 
     func stop() { try? input.fileHandleForWriting.close() }
 
+    func terminate() {
+        stop()
+        if process.isRunning { process.terminate() }
+    }
+
+    func forceKill() {
+        stop()
+        let pid = process.processIdentifier
+        if process.isRunning, pid > 0 { kill(pid, SIGKILL) }
+    }
+
+    static func processEnvironment() -> [String: String] {
+        var environment = ProcessInfo.processInfo.environment
+        // Finder normally omits XDG_CONFIG_HOME. Prefer an existing native identity.
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let config = home.appendingPathComponent(".config")
+        if environment["XDG_CONFIG_HOME"]?.isEmpty != false,
+            !FileManager.default.fileExists(
+                atPath: home.appendingPathComponent("Library/Application Support/unified-input/identity").path),
+            FileManager.default.fileExists(atPath: config.appendingPathComponent("unified-input/identity").path)
+        {
+            environment["XDG_CONFIG_HOME"] = config.path
+        }
+        return environment
+    }
+
     // Read each pipe independently. A long-lived waiting connection must not
     // block a different child's short response on Foundation's file I/O queue.
     private func lines(_ handle: FileHandle) -> AsyncStream<Data> {
@@ -208,18 +234,7 @@ final class Helper {
         process.arguments = ["--app"]
         process.standardInput = input
         process.standardOutput = output
-        var environment = ProcessInfo.processInfo.environment
-        // Finder normally omits XDG_CONFIG_HOME. Prefer an existing native identity.
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let config = home.appendingPathComponent(".config")
-        if environment["XDG_CONFIG_HOME"]?.isEmpty != false,
-            !FileManager.default.fileExists(
-                atPath: home.appendingPathComponent("Library/Application Support/unified-input/identity").path),
-            FileManager.default.fileExists(atPath: config.appendingPathComponent("unified-input/identity").path)
-        {
-            environment["XDG_CONFIG_HOME"] = config.path
-        }
-        process.environment = environment
+        process.environment = Self.processEnvironment()
 
         let data = try JSONEncoder().encode(request) + Data([10])
         try process.run()
@@ -347,6 +362,37 @@ final class Model: ObservableObject {
         resume = false
         operation?.cancel()
         helper?.stop()
+    }
+
+    // Cancel sharing/pairing, close the --app helper stdin, and wait for it to
+    // exit (releasing CGEventTap, cursor state, and unified-input.lock) before
+    // the updater swaps the app bundle and relaunches.
+    func stopForUpdate() async {
+        resume = false
+        let current = operation
+        let child = helper
+        current?.cancel()
+        child?.stop()
+        if let current {
+            let reaper = Task {
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled else { return }
+                child?.terminate()
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
+                child?.forceKill()
+            }
+            await current.value
+            reaper.cancel()
+        }
+        helper = nil
+        operation = nil
+        busy = false
+        sharing = false
+        connected = false
+        pairing = false
+        invitation = nil
+        paired = false
     }
 
     private func submit(_ request: Request?) {

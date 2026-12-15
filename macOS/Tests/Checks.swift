@@ -7,6 +7,7 @@ struct Checks {
         _ = NSApplication.shared
         guideChecks()
         geometry()
+        try await updaterChecks()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         var allowed = false
@@ -96,10 +97,15 @@ struct Checks {
         precondition(prompts.count == 4 && !troy.sharing && abed.sharing)
         abed.toggle()
         try await until { !abed.busy }
+        // Verify stopForUpdate() cleanly terminates active sharing and releases unified-input.lock.
         configure("abed")
+        abed.toggle()
+        try await until { abed.sharing && !abed.busy }
+        await abed.stopForUpdate()
+        precondition(!abed.sharing && !abed.connected && !abed.busy)
         abed.refresh()
         try await until { !abed.busy }
-        precondition(abed.layout?.revision == 3 && abed.layout?.position == nil)
+        precondition(abed.layout?.revision == 3 && abed.layout?.position == nil && abed.error == nil)
         configure("troy")
         for setting: Position? in [
             Position(side: .left), Position(side: .left, offset: Offset(percent: 0)),
