@@ -1,15 +1,24 @@
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+#[cfg(any(target_os = "macos", test))]
+use std::io::Write;
+use std::io::{Read, Seek, SeekFrom};
+#[cfg(any(target_os = "macos", test))]
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+#[cfg(any(target_os = "macos", test))]
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::Duration;
+#[cfg(any(target_os = "macos", test))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{Access, FlockOperation};
 use serde::{Deserialize, Serialize};

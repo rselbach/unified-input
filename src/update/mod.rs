@@ -19,9 +19,11 @@ pub const PUBLIC_KEY: &str = "2obyIySbPw8xSuXQwzSw2sCbOixUww08jk95se82unc=";
 pub const BUNDLE_ID: &str = "com.rselbach.UnifiedInput";
 
 /// Application bundle directory name inside release ZIPs and `/Applications`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const APP_NAME: &str = "Unified Input.app";
 
 /// Code signature requirement every staged macOS update bundle must satisfy.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const CODE_REQUIREMENT: &str = include_str!("../../update-requirement.txt");
 
 #[cfg(target_os = "macos")]

@@ -488,6 +488,11 @@ final class UpdateModel: ObservableObject {
 
     func restartToUpdate() {
         guard !restarting, !isDisabled else { return }
+        guard writer != nil else {
+            showManualFeedback = true
+            errorMessage = "The updater is not running. Quit and reopen Unified Input to try again."
+            return
+        }
         errorMessage = nil
         restarting = true
         restartTask?.cancel()
@@ -498,7 +503,11 @@ final class UpdateModel: ObservableObject {
                 restarting = false
                 return
             }
-            send(.restart)
+            if !send(.restart) {
+                restarting = false
+                showManualFeedback = true
+                errorMessage = "The updater stopped unexpectedly. Quit and reopen Unified Input to try again."
+            }
         }
     }
 
@@ -593,11 +602,13 @@ final class UpdateModel: ObservableObject {
         }
     }
 
-    private func send(_ command: UpdaterCommand) {
+    @discardableResult
+    private func send(_ command: UpdaterCommand) -> Bool {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
-        guard let writer, let data = try? encoder.encode(command) else { return }
+        guard let writer, let data = try? encoder.encode(command) else { return false }
         writer.writeLine(data)
+        return true
     }
 
     private nonisolated static func lines(_ handle: FileHandle) -> AsyncStream<Data> {

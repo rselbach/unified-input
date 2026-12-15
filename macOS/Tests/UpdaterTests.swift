@@ -7,6 +7,7 @@ extension Checks {
         updaterURLValidation()
         updaterDirectStateTransitions()
         try await updaterSubprocessLifecycle()
+        try await updaterRealRustBinaryHandshake()
         updaterMenuLayoutChecks()
         print("Updater protocol, state transitions, subprocess handoff and layout checks passed.")
     }
@@ -298,16 +299,6 @@ extension Checks {
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
 
-        func waitUntil(line: Int = #line, _ predicate: () -> Bool) async throws {
-            let deadline = Date.now.addingTimeInterval(5)
-            while !predicate() && Date.now < deadline {
-                try await Task.sleep(for: .milliseconds(15))
-            }
-            guard predicate() else {
-                throw Failure(message: "Updater test timed out at line \(line)")
-            }
-        }
-
         // Phase 1: check -> ready -> setAutomatic(false) -> download -> restart_result(applied: false) recovery.
         var opened: [URL] = []
         var terminated = 0
@@ -405,6 +396,93 @@ extension Checks {
         applyUpdater.restartToUpdate()
         try await waitUntil { applyTerminated == 1 }
         precondition(prepareCount == 1)
+
+        // Restarting when the updater subprocess is not running must not stick in restarting=true.
+        let offline = UpdateModel(
+            initPayload: UpdaterInit(
+                bundlePath: "/Applications/Unified Input.app",
+                version: "0.1.0",
+                build: 10,
+                parentPID: 100,
+                osVersion: "15.4.0"
+            ))
+        offline.handle(
+            .snapshot(
+                UpdateSnapshot(
+                    status: .ready(version: "0.2.0"),
+                    control: UpdateControl(title: "Restart to Update", enabled: true, action: .restart),
+                    caption: nil,
+                    automatic: true,
+                    lastCheck: nil,
+                    notesURL: nil
+                )))
+        offline.restartToUpdate()
+        precondition(!offline.restarting)
+        precondition(offline.showManualFeedback)
+        precondition(offline.errorMessage != nil)
+    }
+
+    private static func waitUntil(line: Int = #line, _ predicate: () -> Bool) async throws {
+        let deadline = Date.now.addingTimeInterval(5)
+        while !predicate() && Date.now < deadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        guard predicate() else {
+            throw Failure(message: "Updater test timed out at line \(line)")
+        }
+    }
+
+    private static func updaterRealRustBinaryHandshake() async throws {
+        let executable = Bundle.main.executableURL!
+            .deletingLastPathComponent()
+            .appendingPathComponent("unified-input")
+        precondition(FileManager.default.isExecutableFile(atPath: executable.path))
+
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("unified-input-real-updater-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let env = [
+            "HOME": tempRoot.path,
+            "XDG_CONFIG_HOME": tempRoot.appendingPathComponent("config").path,
+            "XDG_STATE_HOME": tempRoot.appendingPathComponent("state").path,
+        ]
+
+        // Dev build (build == 0) must emit a disabled snapshot from the real Rust binary.
+        let devUpdater = UpdateModel(
+            executableURL: executable,
+            environment: env,
+            initPayload: UpdaterInit(
+                bundlePath: nil,
+                version: "0.1.0",
+                build: 0,
+                parentPID: UInt32(ProcessInfo.processInfo.processIdentifier),
+                osVersion: "15.4.0"
+            ))
+        devUpdater.start()
+        try await waitUntil { devUpdater.caption != nil && devUpdater.status == .disabled }
+        precondition(!devUpdater.control.enabled)
+        devUpdater.shutdown()
+
+        // Active bundle build must start idle and persist automatic_checks toggle via real Rust IPC.
+        let fakeBundle = tempRoot.appendingPathComponent("Unified Input.app")
+        try FileManager.default.createDirectory(at: fakeBundle, withIntermediateDirectories: true)
+        let activeUpdater = UpdateModel(
+            executableURL: executable,
+            environment: env,
+            initPayload: UpdaterInit(
+                bundlePath: fakeBundle.path,
+                version: "0.1.0",
+                build: 42,
+                parentPID: UInt32(ProcessInfo.processInfo.processIdentifier),
+                osVersion: "15.4.0"
+            ))
+        activeUpdater.start()
+        try await waitUntil { activeUpdater.status == .idle && activeUpdater.automatic }
+        activeUpdater.setAutomatic(false)
+        try await waitUntil { !activeUpdater.automatic }
+        activeUpdater.shutdown()
     }
 
     private static func updaterMenuLayoutChecks() {

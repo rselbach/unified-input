@@ -193,6 +193,7 @@ pub struct Updater {
 
 impl Updater {
     /// Starts the self-replacing updater worker on `runtime`.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn start(
         config: Config,
         installer: Arc<dyn Installer>,
@@ -934,7 +935,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn a_newer_release_downloads_stages_and_restarts() {
         let fixture = Fixture::new(41, true).await;
         fixture.publish(42);
@@ -963,7 +964,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn read_only_install_offers_download() {
         let fixture = Fixture::new(41, false).await;
         fixture.publish(42);
@@ -981,7 +982,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn staged_update_survives_failed_checks_and_replays() {
         let fixture = Fixture::new(41, true).await;
         fixture.publish(42);
@@ -1005,7 +1006,7 @@ mod tests {
         assert_eq!(fixture.logged("discard"), ["discard 42"]);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn restart_refreshes_for_newer_release_and_handles_stranded_swap() {
         let fixture = Fixture::new(41, true).await;
         fixture.publish(42);
@@ -1038,7 +1039,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn downgrade_and_bad_signature_are_refused() {
         let fixture = Fixture::new(42, true).await;
         fixture.publish(41);
@@ -1058,7 +1059,7 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn restart_does_not_wait_on_hanging_replacement_download() {
         let fixture = Fixture::new(41, true).await;
         fixture.publish(42);
@@ -1075,7 +1076,7 @@ mod tests {
         assert_eq!(replied, Ok(false));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn background_checks_run_on_launch_and_repeat_on_interval() {
         let schedule = Schedule {
             launch_delay: Duration::from_millis(50),
@@ -1119,7 +1120,7 @@ mod tests {
         assert_eq!(fixture.server.requests("/update.json").len(), count);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn linux_download_only_offers_matching_package() {
         let server = Server::start().await;
         server.put(DEB_PATH, b"deb-bytes".to_vec(), Behavior::Serve);

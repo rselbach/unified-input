@@ -35,6 +35,7 @@ pub(crate) struct TestOverrides {
 
 #[derive(Debug, Deserialize)]
 struct InitMessage {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     bundle_path: Option<String>,
     version: String,
     build: u64,
@@ -333,6 +334,9 @@ fn build_updater(
         if let Some(bundle_path) = init.bundle_path.as_deref().filter(|p| !p.is_empty())
             && init.build > 0
         {
+            if init.parent_pid == 0 {
+                return Err("parent_pid must be non-zero for macOS self-updates".to_owned());
+            }
             let config = Config {
                 feed_url: settings.feed_url,
                 origins: settings.origins,
@@ -516,7 +520,7 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn download_only_protocol_round_trip_checks_toggles_and_opens_download() {
         let server = Server::start().await;
         let deb_path = "/releases/v0.2.0/UnifiedInput-0.2.0-linux-arm64.deb";
@@ -611,7 +615,7 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn macos_protocol_stages_real_bundle_and_restarts() {
         use std::process::{Command, Stdio};
 
