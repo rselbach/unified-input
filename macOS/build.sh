@@ -22,7 +22,12 @@ build_icon() {
 
 main() {
   cd "$(dirname "$0")/.."
-  local app="target/release/Unified Input.app" contents version key
+  local app="target/release/Unified Input.app" contents version build_number
+  build_number="${BUILD_NUMBER:-0}"
+  if [[ ! "${build_number}" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    echo "Expected BUILD_NUMBER to be a non-negative integer, got: ${build_number}" >&2
+    exit 1
+  fi
   cargo build --locked --release --target-dir target
   STAGING=$(mktemp -d target/release/app.XXXXXX)
   trap 'rm -rf "${STAGING}"' EXIT
@@ -31,9 +36,8 @@ main() {
   cp macOS/Info.plist "${contents}/Info.plist"
   version=$(cargo pkgid)
   version="${version##*[#@]}"
-  for key in CFBundleVersion CFBundleShortVersionString; do
-    plutil -insert "${key}" -string "${version}" "${contents}/Info.plist"
-  done
+  plutil -insert CFBundleShortVersionString -string "${version}" "${contents}/Info.plist"
+  plutil -insert CFBundleVersion -string "${build_number}" "${contents}/Info.plist"
   build_icon "${STAGING}/UnifiedInput.iconset" \
     "${contents}/Resources/UnifiedInput.icns"
   cp target/release/unified-input "${contents}/MacOS/"

@@ -60,7 +60,7 @@ notarize() {
 
 main() {
   cd "$(dirname "$0")/.."
-  local app="target/release/Unified Input.app" name version archive binary
+  local app="target/release/Unified Input.app" name version build_number archive binary requirement
   for name in APPLE_ID APPLE_APP_SPECIFIC_PASSWORD APPLE_TEAM_ID \
     MACOS_CERTIFICATE_P12_BASE64 \
     MACOS_CERTIFICATE_PASSWORD; do
@@ -69,8 +69,18 @@ main() {
       exit 1
     fi
   done
+  if [[ ! -s update-requirement.txt ]]; then
+    echo "Missing update-requirement.txt at repository root" >&2
+    exit 1
+  fi
   version=$(plutil -extract CFBundleShortVersionString raw -o - \
     "${app}/Contents/Info.plist")
+  build_number=$(plutil -extract CFBundleVersion raw -o - \
+    "${app}/Contents/Info.plist")
+  if [[ ! "${build_number}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Expected a positive integer CFBundleVersion for release builds, got: ${build_number}" >&2
+    exit 1
+  fi
   archive="UnifiedInput-${version}-macos-arm64.zip"
   for binary in "Unified Input" unified-input; do
     if [[ "$(lipo -archs "${app}/Contents/MacOS/${binary}")" != arm64 ]]; then
@@ -91,10 +101,11 @@ main() {
   notarize "${app}"
 
   # A ZIP cannot itself carry a ticket. Check a fresh extraction before publishing.
-  ditto -c -k --keepParent "${app}" "${WORK}/${archive}"
+  ditto -c -k --sequesterRsrc --keepParent "${app}" "${WORK}/${archive}"
   ditto -x -k "${WORK}/${archive}" "${WORK}/verify"
   app="${WORK}/verify/Unified Input.app"
-  codesign --verify --deep --strict "${app}"
+  requirement=$(<update-requirement.txt)
+  codesign --verify --deep --strict -R="${requirement}" "${app}"
   xcrun stapler validate "${app}"
   spctl --assess --type execute "${app}"
   mkdir -p target/dist

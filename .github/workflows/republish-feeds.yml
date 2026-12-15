@@ -1,0 +1,103 @@
+name: Republish update feed
+
+# Recover an already signed release without rebuilding or replacing its assets.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Release workflow run of the latest tag whose publish job succeeded
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-stable-feed
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Redeploy signed update feed to GitHub Pages
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/verify-published-feeds.py
+          persist-credentials: false
+
+      - name: Validate the source release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          if [[ ! "${RUN_ID}" =~ ^[0-9]+$ ]]; then
+            echo "::error::run_id must be numeric, got: ${RUN_ID}" >&2
+            exit 1
+          fi
+          run_info="$(gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}" \
+            --jq 'select(.path == ".github/workflows/release.yml" and
+              .event == "push" and (.head_branch | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))) | "\(.head_branch)\t\(.head_sha)"')"
+          if [[ -z "${run_info}" ]]; then
+            echo "::error::run ${RUN_ID} is not a tagged Release run" >&2
+            exit 1
+          fi
+          IFS=$'\t' read -r tag head_sha <<<"${run_info}"
+          tag_sha="$(gh api "repos/${GH_REPO}/commits/refs/tags/${tag}" --jq '.sha')"
+          if [[ "${head_sha}" != "${tag_sha}" ]]; then
+            echo "::error::run ${RUN_ID} commit ${head_sha} does not match ${tag} (${tag_sha})" >&2
+            exit 1
+          fi
+          # Matches the publish job name in .github/workflows/release.yml.
+          publish="$(gh api --paginate "repos/${GH_REPO}/actions/runs/${RUN_ID}/jobs" \
+            --jq '.jobs[] | select(.name == "Publish GitHub release and sign update feed") | .conclusion')"
+          if [[ "${publish}" != "success" ]]; then
+            echo "::error::run ${RUN_ID} did not publish ${tag}" >&2
+            exit 1
+          fi
+          latest="$(gh api --paginate "repos/${GH_REPO}/tags" --jq '.[].name' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -V \
+            | tail -n 1 || true)"
+          if [[ -z "${latest}" || "${tag}" != "${latest}" ]]; then
+            echo "::error::${tag} is not the latest release (${latest:-none})" >&2
+            exit 1
+          fi
+
+      - name: Download signed Pages artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: github-pages
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ github.token }}
+          path: previous
+
+      - name: Verify candidate feed does not roll back published build
+        run: python3 scripts/verify-published-feeds.py --check-advance --allow-same-build previous/artifact.tar
+
+      - name: Recover the signed feed
+        run: |
+          mkdir -p _site
+          tar -xf previous/artifact.tar -C _site
+          test -f _site/update.json
+          touch _site/.nojekyll
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+
+      - name: Verify the public feed
+        run: python3 scripts/verify-published-feeds.py previous/artifact.tar

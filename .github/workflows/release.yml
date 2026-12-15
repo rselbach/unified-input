@@ -13,9 +13,70 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  check-tag:
+    name: Validate release version and tag
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.validate.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate version, tag ancestry, and release ordering
+        id: validate
+        env:
+          TAG: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          version="$(python3 -c 'import tomllib
+          with open("Cargo.toml", "rb") as f:
+              print(tomllib.load(f)["package"]["version"])')"
+          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a stable X.Y.Z package version in Cargo.toml, got: ${version}" >&2
+            exit 1
+          fi
+          echo "version=${version}" >>"${GITHUB_OUTPUT}"
+
+          if [[ "${REF_TYPE}" == "tag" ]]; then
+            if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Tag ${TAG} is not a final version (vX.Y.Z)" >&2
+              exit 1
+            fi
+            if [[ "${TAG}" != "v${version}" ]]; then
+              echo "::error::Expected tag v${version} to match Cargo.toml, got ${TAG}" >&2
+              exit 1
+            fi
+            git fetch --no-tags origin main
+            if ! git merge-base --is-ancestor "${GITHUB_SHA}" FETCH_HEAD; then
+              echo "::error::Tag ${TAG} (${GITHUB_SHA}) is not an ancestor of origin/main" >&2
+              exit 1
+            fi
+            latest="$(git tag --list 'v*' \
+              | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' \
+              | grep -vxF "${TAG}" \
+              | sort -V \
+              | tail -n 1 || true)"
+            if [[ -n "${latest}" ]]; then
+              newest="$(printf '%s\n' "${latest}" "${TAG}" | sort -V | tail -n 1)"
+              if [[ "${newest}" != "${TAG}" ]]; then
+                echo "::error::Tag ${TAG} is not newer than existing tag ${latest}" >&2
+                exit 1
+              fi
+            fi
+          fi
+
+      - name: Lint release scripts and self-test feed verifier
+        run: |
+          shellcheck macOS/build.sh macOS/notarize.sh
+          python3 scripts/verify-published-feeds.py --self-test
+
   macos:
     name: Test, build and notarize for Apple Silicon
-    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    needs: check-tag
     runs-on: macos-26
     timeout-minutes: 60
     environment: release
@@ -24,22 +85,25 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Check architecture and release version
+      - name: Check architecture and Rust toolchain
         run: |
           if [[ "$(uname -m)" != arm64 ]]; then
-            echo "Expected an Apple Silicon runner" >&2
+            echo "::error::Expected an Apple Silicon runner" >&2
             exit 1
           fi
-          version=$(cargo pkgid --locked)
-          version="${version##*[#@]}"
-          if [[ ! "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Expected a stable X.Y.Z package version" >&2
-            exit 1
+          if ! command -v rustc >/dev/null 2>&1 || ! python3 -c '
+          import subprocess, sys, tomllib
+          with open("Cargo.toml", "rb") as f:
+              msrv = tuple(map(int, tomllib.load(f)["package"]["rust-version"].split(".")[:2]))
+          ver = subprocess.check_output(["rustc", "--version"], text=True).split()[1].split("-")[0]
+          parts = tuple(map(int, ver.split(".")[:2]))
+          sys.exit(0 if parts >= msrv else 1)
+          '; then
+            rustup toolchain install stable --profile minimal
+            rustup default stable
           fi
-          if [[ "${GITHUB_REF_TYPE}" == tag && "${GITHUB_REF_NAME}" != "v${version}" ]]; then
-            echo "Expected tag v${version} to match Cargo.toml" >&2
-            exit 1
-          fi
+          rustc --version
+          cargo --version
 
       - name: Test the engine and menu app
         run: |
@@ -47,6 +111,8 @@ jobs:
           ./macOS/test.sh
 
       - name: Build the app and bundled helper
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
         run: ./macOS/build.sh
 
       - name: Sign, notarize, staple and verify the ZIP
@@ -66,29 +132,194 @@ jobs:
           compression-level: 0
           retention-days: 7
 
-  publish:
-    name: Publish GitHub release
-    needs: macos
+  update-tool:
+    name: Build update-tool on Linux
+    needs: check-tag
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Ensure Rust toolchain meets MSRV
+        run: |
+          if ! command -v rustc >/dev/null 2>&1 || ! python3 -c '
+          import subprocess, sys, tomllib
+          with open("Cargo.toml", "rb") as f:
+              msrv = tuple(map(int, tomllib.load(f)["package"]["rust-version"].split(".")[:2]))
+          ver = subprocess.check_output(["rustc", "--version"], text=True).split()[1].split("-")[0]
+          parts = tuple(map(int, ver.split(".")[:2]))
+          sys.exit(0 if parts >= msrv else 1)
+          '; then
+            rustup toolchain install stable --profile minimal
+            rustup default stable
+          fi
+          rustc --version
+          cargo --version
+
+      - name: Build unified-input binary
+        run: cargo build --locked --release --bin unified-input
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unified-input-update-tool
+          path: target/release/unified-input
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    # Job name is matched by .github/workflows/republish-feeds.yml.
+    name: Publish GitHub release and sign update feed
+    needs: [check-tag, macos, update-tool]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: macOS/Info.plist
+          persist-credentials: false
+
+      - name: Validate signing secret
+        env:
+          SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY || secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
+        run: |
+          if [[ -z "${SIGNING_KEY}" ]]; then
+            echo "::error::Missing signing secret: set UPDATE_SIGNING_KEY or SPARKLE_EDDSA_PRIVATE_KEY in the release environment" >&2
+            exit 1
+          fi
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: unified-input-macos-arm64
-      - name: Verify the tag and publish the checked archive
+          path: release
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unified-input-update-tool
+          path: ${{ runner.temp }}/update-tool
+
+      - name: Verify tag and archive checksum
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check-tag.outputs.version }}
         run: |
-          archive="UnifiedInput-${GITHUB_REF_NAME#v}-macos-arm64.zip"
-          sha256sum --check "${archive}.sha256"
-          commit=$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${GITHUB_REF_NAME}" --jq .sha)
+          archive="UnifiedInput-${VERSION}-macos-arm64.zip"
+          (
+            cd release
+            sha256sum --check "${archive}.sha256"
+          )
+          commit="$(gh api "repos/${GITHUB_REPOSITORY}/commits/refs/tags/${GITHUB_REF_NAME}" --jq .sha)"
           if [[ "${commit}" != "${GITHUB_SHA}" ]]; then
-            echo "The release tag moved after checkout" >&2
+            echo "::error::The release tag moved after checkout" >&2
             exit 1
           fi
-          gh release create "${GITHUB_REF_NAME}" "${archive}" "${archive}.sha256" \
-            --repo "${GITHUB_REPOSITORY}" --verify-tag --generate-notes \
+
+      - name: Sign the update feed
+        env:
+          VERSION: ${{ needs.check-tag.outputs.version }}
+          BUILD: ${{ github.run_number }}
+          SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY || secrets.SPARKLE_EDDSA_PRIVATE_KEY }}
+        run: |
+          chmod +x "${RUNNER_TEMP}/update-tool/unified-input"
+          minimum_os="$(python3 -c 'import plistlib
+          with open("macOS/Info.plist", "rb") as f:
+              print(plistlib.load(f)["LSMinimumSystemVersion"])')"
+          if [[ -z "${minimum_os}" ]]; then
+            echo "::error::Missing LSMinimumSystemVersion in macOS/Info.plist" >&2
+            exit 1
+          fi
+          archive="UnifiedInput-${VERSION}-macos-arm64.zip"
+          download_url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${archive}"
+          notes_url="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${GITHUB_REF_NAME}"
+          mkdir -p _site
+          "${RUNNER_TEMP}/update-tool/unified-input" update-tool sign-feed \
+            --version "${VERSION}" \
+            --build "${BUILD}" \
+            --published-at "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
+            --notes-url "${notes_url}" \
+            --artifact "macos,arm64,app-zip,${minimum_os},release/${archive},${download_url}" \
+            --out _site/update.json <<<"${SIGNING_KEY}"
+          touch _site/.nojekyll
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check-tag.outputs.version }}
+        run: |
+          archive="UnifiedInput-${VERSION}-macos-arm64.zip"
+          gh release create "${GITHUB_REF_NAME}" \
+            "release/${archive}" \
+            "release/${archive}.sha256" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag \
+            --generate-notes \
             --title "Unified Input ${GITHUB_REF_NAME}"
+
+      - name: Verify published release assets against signed feed
+        env:
+          VERSION: ${{ needs.check-tag.outputs.version }}
+          BUILD: ${{ github.run_number }}
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if "${RUNNER_TEMP}/update-tool/unified-input" update-tool verify-feed _site/update.json \
+              --version "${VERSION}" --build "${BUILD}" --os macos --arch arm64 --download; then
+              exit 0
+            fi
+            if [[ "${attempt}" -lt 5 ]]; then
+              echo "Verification attempt ${attempt} failed; retrying in 15s" >&2
+              sleep 15
+            fi
+          done
+          echo "::error::Published release assets do not match the signed feed" >&2
+          exit 1
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: _site
+          retention-days: 90
+
+  deploy-feeds:
+    name: Deploy update feed to GitHub Pages
+    needs: publish
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: pages-stable-feed
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/verify-published-feeds.py
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: github-pages
+          path: published
+
+      - name: Verify candidate feed advances published build
+        run: python3 scripts/verify-published-feeds.py --check-advance published/artifact.tar
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
+
+      - name: Verify published feed
+        run: python3 scripts/verify-published-feeds.py published/artifact.tar
